@@ -5,9 +5,10 @@
 	import MusicIcon from '@lucide/svelte/icons/music';
 	import StarIcon from '@lucide/svelte/icons/star';
 	import SendIcon from '@lucide/svelte/icons/send';
-	import { Button } from '$lib/components/ui/button/index.js';
 	import { Badge } from '$lib/components/ui/badge/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
 	import * as Card from '$lib/components/ui/card/index.js';
+	import { Skeleton } from '$lib/components/ui/skeleton/index.js';
 	import { fmtSize } from '$lib/api/files';
 	import { fetchBlobUrl } from '$lib/api/client';
 	import { accentFor } from '$lib/colors';
@@ -38,12 +39,15 @@
 	const accent = $derived(accentFor(file.categoryId ?? file.fileType));
 
 	let thumbnailUrl = $state<string | null>(null);
+	let thumbnailLoading = $state(false);
 
 	$effect(() => {
 		if (file.fileType !== 'photo') {
 			thumbnailUrl = null;
+			thumbnailLoading = false;
 			return;
 		}
+		thumbnailLoading = true;
 		let cancelled = false;
 		let objectUrl: string | null = null;
 		fetchBlobUrl(`/files/${file.id}/thumbnail`)
@@ -54,9 +58,11 @@
 				}
 				objectUrl = url;
 				thumbnailUrl = url;
+				thumbnailLoading = false;
 			})
 			.catch(() => {
 				// fall back to the generic icon
+				thumbnailLoading = false;
 			});
 		return () => {
 			cancelled = true;
@@ -76,60 +82,64 @@
 	}
 </script>
 
-<Card.Root class="gap-3 rounded-2xl border-0 py-4 shadow-sm">
-	<Card.Content class="flex items-start gap-3 px-4">
-		<div
-			class={[
-				'flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-xl',
-				!thumbnailUrl && accent.bg,
-				!thumbnailUrl && accent.dark
-			]}
-		>
-			{#if thumbnailUrl}
-				<img src={thumbnailUrl} alt={file.fileName} class="size-full object-cover" />
+<Card.Root class="gap-0 overflow-hidden rounded-xl p-0 shadow-none">
+	<div
+		class={[
+			'aspect-square overflow-hidden',
+			!thumbnailUrl && !thumbnailLoading && accent.bg,
+			!thumbnailUrl && !thumbnailLoading && accent.dark
+		]}
+	>
+		{#if thumbnailLoading}
+			<Skeleton class="size-full rounded-none" />
+		{:else if thumbnailUrl}
+			<img src={thumbnailUrl} alt={file.fileName} class="size-full object-cover" />
+		{:else}
+			<div class="flex size-full items-center justify-center">
+				<Icon class={['size-9', accent.text]} />
+			</div>
+		{/if}
+	</div>
+
+	<div class="border-t p-3">
+		<p class="truncate text-sm font-medium">{file.fileName}</p>
+		<p class="mt-0.5 text-xs text-muted-foreground">
+			{fmtSize(file.fileSize)} · {new Date(file.createdAt).toLocaleDateString('id-ID')}
+		</p>
+
+		<div class="mt-2 flex items-center justify-between gap-1">
+			{#if categoryName}
+				<Badge class={['gap-1 rounded-full font-normal', accent.bg, accent.text, accent.dark]}>
+					<span class={['size-1.5 rounded-full', accent.bar]}></span>
+					{categoryName}
+				</Badge>
 			{:else}
-				<Icon class={['size-5', accent.text]} />
+				<span></span>
 			{/if}
-		</div>
-		<div class="min-w-0 flex-1">
-			<div class="flex items-start justify-between gap-2">
-				<p class="truncate text-sm font-medium">{file.fileName}</p>
+			<div class="-mr-1.5 flex shrink-0 items-center">
 				<Button
 					variant="ghost"
 					size="icon"
-					class="size-7 shrink-0 rounded-full"
+					class="size-7"
 					onclick={() => onToggleFavorite(file)}
 					aria-label={file.isFavorite ? 'Hapus dari favorit' : 'Tandai favorit'}
 				>
-					<StarIcon class={file.isFavorite ? 'size-4 fill-yellow-400 text-yellow-400' : 'size-4'} />
+					<StarIcon
+						class={file.isFavorite ? 'size-3.5 fill-yellow-400 text-yellow-400' : 'size-3.5'}
+					/>
+				</Button>
+				<Button
+					variant="ghost"
+					size="icon"
+					class="size-7"
+					onclick={handleResend}
+					disabled={resending}
+					aria-label="Kirim ulang"
+					title="Kirim ulang ke Telegram"
+				>
+					<SendIcon class="size-3.5" />
 				</Button>
 			</div>
-			{#if file.caption}
-				<p class="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{file.caption}</p>
-			{/if}
-			<div class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-				<span>{fmtSize(file.fileSize)}</span>
-				{#if categoryName}
-					<Badge class={['gap-1 rounded-full font-normal', accent.bg, accent.text, accent.dark]}>
-						<span class={['size-1.5 rounded-full', accent.bar]}></span>
-						{categoryName}
-					</Badge>
-				{/if}
-				{#if file.eventDate}
-					<span>· {file.eventDate}</span>
-				{/if}
-				<span>· {new Date(file.createdAt).toLocaleDateString('id-ID')}</span>
-			</div>
-			<Button
-				variant="outline"
-				size="sm"
-				class="mt-3 h-7 rounded-full text-xs"
-				onclick={handleResend}
-				disabled={resending}
-			>
-				<SendIcon class="size-3" />
-				{resending ? 'Mengirim...' : 'Kirim ulang'}
-			</Button>
 		</div>
-	</Card.Content>
+	</div>
 </Card.Root>

@@ -61,6 +61,20 @@ export async function getMe() {
   return call<{ id: number; username: string }>("getMe", {});
 }
 
+export async function getFile(fileId: string): Promise<{ file_path?: string }> {
+  return call<{ file_id: string; file_path?: string }>("getFile", { file_id: fileId });
+}
+
+// Downloads the raw file bytes from Telegram's file CDN (separate from the Bot API's JSON
+// endpoint). Used to proxy thumbnails/files to the browser without exposing BOT_TOKEN client-side.
+export async function downloadFile(fileId: string): Promise<Response> {
+  const { file_path } = await getFile(fileId);
+  if (!file_path) throw new Error(`getFile returned no file_path for ${fileId}`);
+  const res = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN()}/${file_path}`);
+  if (!res.ok) throw new Error(`failed to download file: ${res.status}`);
+  return res;
+}
+
 export async function sendMessage(
   chatId: number,
   text: string,

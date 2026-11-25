@@ -18,6 +18,7 @@ import {
   getCategoryById,
   getCategoryByThreadId,
   getTagByName,
+  getTagByIdForUser,
   countFilesByCategory,
   getRecentFiles,
   getFavoriteFiles,
@@ -25,7 +26,7 @@ import {
   getTagWithCount,
   getStats,
 } from "./queries";
-import { copyMessage } from "../../lib/telegram";
+import { copyMessage, downloadFile } from "../../lib/telegram";
 import type { ServiceResult, FileInfo, FileDetail } from "./types";
 
 // ─── Upload ───────────────────────────────────────────────────────────────────
@@ -93,6 +94,32 @@ export async function getFileDetail(id: string): Promise<ServiceResult<FileDetai
   return { ok: true, value: { ...toFileInfo(row), tags: fileTags } };
 }
 
+// Only photos have a usable preview — Telegram photo messages store the image itself as
+// `fileId`, while video/audio/document `fileId`s point at non-image binaries.
+export async function getThumbnail(
+  id: string,
+): Promise<ServiceResult<{ body: ReadableStream<Uint8Array>; contentType: string }>> {
+  const row = await getFileById(id);
+  if (!row || row.fileType !== "photo") {
+    return { ok: false, error: { code: "NOT_FOUND", message: "thumbnail tidak tersedia" } };
+  }
+  try {
+    const res = await downloadFile(row.fileId);
+    if (!res.body) {
+      return { ok: false, error: { code: "TELEGRAM_ERROR", message: "file kosong" } };
+    }
+    return {
+      ok: true,
+      value: { body: res.body, contentType: res.headers.get("content-type") ?? "image/jpeg" },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: { code: "TELEGRAM_ERROR", message: err instanceof Error ? err.message : "gagal mengambil file" },
+    };
+  }
+}
+
 // ─── Resend ───────────────────────────────────────────────────────────────────
 
 export async function resendFile(
@@ -109,7 +136,7 @@ export async function resendFile(
     const sent = await copyMessage(toChatId, Number(row.storageChatId), row.storageMessageId);
     return { ok: true, value: { messageId: sent.message_id } };
   } catch (e) {
-    return { ok: false, error: { code: "TELEGRAM_ERROR", message: (e as Error).message } };
+    return { ok: false, error: { code: "TELEGRAM_ERROR", message: e instanceof Error ? e.message : String(e) } };
   }
 }
 
@@ -228,8 +255,8 @@ export async function updateTag(
   userId: number,
   name: string,
 ): Promise<ServiceResult<true>> {
-  const rows = await getTagsByUser(userId);
-  if (!rows.find((t) => t.id === id)) {
+  const tag = await getTagByIdForUser(id, userId);
+  if (!tag) {
     return { ok: false, error: { code: "NOT_FOUND", message: "tag tidak ditemukan" } };
   }
   try {
@@ -241,8 +268,8 @@ export async function updateTag(
 }
 
 export async function removeTag(id: string, userId: number): Promise<ServiceResult<true>> {
-  const rows = await getTagsByUser(userId);
-  if (!rows.find((t) => t.id === id)) {
+  const tag = await getTagByIdForUser(id, userId);
+  if (!tag) {
     return { ok: false, error: { code: "NOT_FOUND", message: "tag tidak ditemukan" } };
   }
   await deleteTag(id);

@@ -84,6 +84,11 @@ export async function getTagByName(userId: number, name: string): Promise<TagRow
   return rows[0];
 }
 
+export async function getTagByIdForUser(id: string, userId: number): Promise<TagRow | undefined> {
+  const rows = await db.select().from(tags).where(and(eq(tags.id, id), eq(tags.userId, userId)));
+  return rows[0];
+}
+
 export async function renameTag(id: string, name: string): Promise<void> {
   await db.update(tags).set({ name }).where(eq(tags.id, id));
 }

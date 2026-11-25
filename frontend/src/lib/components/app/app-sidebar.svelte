@@ -55,6 +55,7 @@
 					{#each items as item (item.title)}
 						<Sidebar.MenuItem>
 							<Sidebar.MenuButton
+								size="lg"
 								isActive={page.url.pathname === item.url}
 								tooltipContent={item.title}
 							>
@@ -74,7 +75,7 @@
 	<Sidebar.Footer>
 		<Sidebar.Menu>
 			<Sidebar.MenuItem>
-				<Sidebar.MenuButton tooltipContent="Keluar" onclick={handleLogout}>
+				<Sidebar.MenuButton size="lg" tooltipContent="Keluar" onclick={handleLogout}>
 					<LogOutIcon />
 					<span>Keluar</span>
 				</Sidebar.MenuButton>

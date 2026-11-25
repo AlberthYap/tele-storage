@@ -17,6 +17,7 @@ import {
   listRecent,
   listFavorites,
   getStatistics,
+  getThumbnail,
 } from "./service";
 import type { ServiceError, ServiceResult } from "./types";
 
@@ -91,6 +92,22 @@ export const filesRoute = new Elysia()
   .get("/files/:id", async ({ params, set }) => unwrap(await getFileDetail(params.id), set), {
     params: t.Object({ id: t.String() }),
   })
+
+  .get(
+    "/files/:id/thumbnail",
+    async ({ params, set }) => {
+      const r = await getThumbnail(params.id);
+      if (!r.ok) return unwrap(r, set);
+      return new Response(r.value.body, {
+        headers: {
+          "Content-Type": r.value.contentType,
+          // Telegram file bytes for a given fileId are immutable; cache aggressively.
+          "Cache-Control": "private, max-age=86400, immutable",
+        },
+      });
+    },
+    { params: t.Object({ id: t.String() }) },
+  )
 
   .post(
     "/files/:id/resend",

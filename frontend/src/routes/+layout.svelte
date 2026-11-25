@@ -2,12 +2,56 @@
 	import './layout.css';
 	import favicon from '#lib/assets/favicon.svg';
 	import type { LayoutProps } from './$types';
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import AppSidebar from '$lib/components/app/app-sidebar.svelte';
+	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
+	import { Separator } from '$lib/components/ui/separator/index.js';
+	import { auth } from '$lib/api/auth.svelte';
 
 	let { children }: LayoutProps = $props();
+
+	let ready = $state(false);
+
+	onMount(() => {
+		auth.hydrate();
+		if (!auth.isAuthenticated && page.url.pathname !== '/login') {
+			void goto(resolve('/login'));
+		}
+		ready = true;
+	});
+
+	const isLoginPage = $derived(page.url.pathname === '/login');
+
+	// Redirect if the session expires (refresh token rejected) while using the app.
+	$effect(() => {
+		if (ready && !auth.isAuthenticated && !isLoginPage) {
+			void goto(resolve('/login'));
+		}
+	});
 </script>
 
 <svelte:head>
 	<link rel="icon" href={favicon} />
 </svelte:head>
 
-{@render children()}
+{#if !ready}
+	<div class="flex min-h-svh items-center justify-center"></div>
+{:else if isLoginPage}
+	{@render children()}
+{:else}
+	<Sidebar.Provider style="--sidebar-width: 18rem">
+		<AppSidebar />
+		<Sidebar.Inset>
+			<header class="flex h-14 shrink-0 items-center gap-2 border-b px-4">
+				<Sidebar.Trigger class="-ml-1" />
+				<Separator orientation="vertical" class="mr-2 h-4" />
+			</header>
+			<div class="flex flex-1 flex-col gap-4 p-4 md:p-6">
+				{@render children()}
+			</div>
+		</Sidebar.Inset>
+	</Sidebar.Provider>
+{/if}

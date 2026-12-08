@@ -126,7 +126,8 @@ function parseFile(msg: Record<string, unknown>, chatId: number): PendingFile | 
 
   if (msg.photo) {
     const sizes = msg.photo as TgPhotoSize[];
-    const best = sizes[sizes.length - 1]!; // Telegram sends multiple sizes; last = highest resolution
+    // Telegram sends multiple sizes; last = highest resolution
+    const best = sizes[sizes.length - 1]!;
     return {
       ...base,
       fileId: best.file_id,
@@ -314,9 +315,16 @@ export async function handleCallbackQuery(
   if (data.startsWith(CB.FAV_PREFIX)) return handleFavoriteToggle(chatId, data);
   if (data === CB.BQUERY_SKIP) return handleBrowseQuerySkip(chatId, threadId);
   if (data.startsWith(CB.BCAT_PREFIX)) return handleBrowseCategoryStep(chatId, data, threadId);
-  if (data.startsWith(CB.BTAG_PREFIX) || data === CB.BTAG_SKIP || data === CB.BTAG_DONE) return handleBrowseTagStep(chatId, data, threadId);
-  if (data === CB.BDATE_SKIP || data === CB.BDATE_PICK) return handleBrowseDateStep(chatId, data, threadId);
-  if (data === CB.BROWSE_SELECT || data === CB.BROWSE_DOWNLOAD_SELECTED || data.startsWith("browse:")) return handleBrowseNav(chatId, data, threadId);
+  if (data.startsWith(CB.BTAG_PREFIX) || data === CB.BTAG_SKIP || data === CB.BTAG_DONE)
+    return handleBrowseTagStep(chatId, data, threadId);
+  if (data === CB.BDATE_SKIP || data === CB.BDATE_PICK)
+    return handleBrowseDateStep(chatId, data, threadId);
+  if (
+    data === CB.BROWSE_SELECT ||
+    data === CB.BROWSE_DOWNLOAD_SELECTED ||
+    data.startsWith("browse:")
+  )
+    return handleBrowseNav(chatId, data, threadId);
 
   // Upload flow — requires an active upload session.
   const session = await getSession(chatId);
@@ -328,7 +336,8 @@ export async function handleCallbackQuery(
   if (data.startsWith(CB.CAT_PREFIX)) return handleCategoryStep(chatId, session, data);
   if (data.startsWith(CB.TAG_PREFIX)) return handleTagStep(chatId, session, data);
   if (data.startsWith(CB.DATE_PREFIX)) return handleDateStep(chatId, session, data);
-  if (data.startsWith(CB.CONFIRM_PREFIX)) return handleConfirmStep(chatId, userId, session, data, callbackQueryId);
+  if (data.startsWith(CB.CONFIRM_PREFIX))
+    return handleConfirmStep(chatId, userId, session, data, callbackQueryId);
 }
 
 async function handleCategoryStep(chatId: number, session: UploadSession, data: string) {
@@ -463,10 +472,12 @@ async function handleConfirmStep(
     const lockKey = `lock:save:${chatId}`;
     const acquired = await redis.set(lockKey, "1", "EX", 300, "NX");
     if (!acquired) {
-      if (callbackQueryId) await answerCallbackQuery(callbackQueryId, "⏳ Sedang diproses, mohon tunggu...");
+      if (callbackQueryId)
+        await answerCallbackQuery(callbackQueryId, "⏳ Sedang diproses, mohon tunggu...");
       return;
     }
-    if (callbackQueryId) await answerCallbackQuery(callbackQueryId, "⏳ Menyimpan file, mohon tunggu...");
+    if (callbackQueryId)
+      await answerCallbackQuery(callbackQueryId, "⏳ Menyimpan file, mohon tunggu...");
     try {
       await saveAll(chatId, session);
     } finally {
@@ -477,7 +488,12 @@ async function handleConfirmStep(
 
 // ─── handleText ───────────────────────────────────────────────────────────────
 
-export async function handleText(chatId: number, userId: number, text: string, threadId: number | null = null) {
+export async function handleText(
+  chatId: number,
+  userId: number,
+  text: string,
+  threadId: number | null = null,
+) {
   const [session, browseSession] = await Promise.all([
     getSession(chatId),
     getBrowseSession(chatId),
@@ -582,7 +598,11 @@ export async function handleText(chatId: number, userId: number, text: string, t
     if (uploadSession?.keyboardMessageId) {
       await editMessageText(chatId, uploadSession.keyboardMessageId, "❌ Upload dibatalkan.", {});
     }
-    await Promise.all([clearSession(chatId), clearBrowseSession(chatId), redis.del(`lock:save:${chatId}`)]);
+    await Promise.all([
+      clearSession(chatId),
+      clearBrowseSession(chatId),
+      redis.del(`lock:save:${chatId}`),
+    ]);
     await sendMessage(chatId, "✅ Sesi dibatalkan.", tOpts);
     return;
   }
@@ -609,7 +629,10 @@ export async function handleText(chatId: number, userId: number, text: string, t
 
   // Manage flow: awaiting new name after item was selected
   const manageSession = await getManageSession(chatId);
-  if (manageSession?.selectedId && (manageSession.action === "rename_category" || manageSession.action === "rename_tag")) {
+  if (
+    manageSession?.selectedId &&
+    (manageSession.action === "rename_category" || manageSession.action === "rename_tag")
+  ) {
     await handleManageRenameInput(chatId, manageSession, text, tOpts);
     return;
   }
@@ -639,12 +662,17 @@ export async function handleText(chatId: number, userId: number, text: string, t
     const dbUserId = getDbUserId(chatId, userId, threadId !== null);
     const result = await issueLoginCode(dbUserId);
     if ("cooldownSeconds" in result) {
-      await sendMessage(chatId, `⏳ Tunggu ${result.cooldownSeconds} detik lagi sebelum minta kode baru.`, tOpts);
+      await sendMessage(
+        chatId,
+        `⏳ Tunggu ${result.cooldownSeconds} detik lagi sebelum minta kode baru.`,
+        tOpts,
+      );
       return;
     }
     await sendMessage(
       chatId,
-      `🔑 Kode login dashboard: \`${result.code}\`\n\nMasukkan kode ini di halaman login. Berlaku 5 menit, cuma bisa dipakai sekali.`,
+      `🔑 Kode login dashboard: \`${result.code}\`\n\n` +
+        `Masukkan kode ini di halaman login. Berlaku 5 menit, cuma bisa dipakai sekali.`,
       { parse_mode: "Markdown", ...tOpts },
     );
     return;
@@ -822,7 +850,11 @@ async function saveAll(chatId: number, session: UploadSession) {
       });
       if (!id) return null; // duplicate — nothing to save, not a failure
       await updateFileStorageRef(id, refChatId, refMessageId);
-      const entry: SavedFileEntry = { id, fileName: file.fileName, isFavorite: false };
+      const entry: SavedFileEntry = {
+        id,
+        fileName: file.fileName,
+        isFavorite: false,
+      };
       return entry;
     },
     {
@@ -872,13 +904,21 @@ async function saveAll(chatId: number, session: UploadSession) {
       reply_markup: favoriteKeyboard(savedFiles),
       ...tOpts,
     });
-    postSaveStates.set(chatId, { messageId: kbMsg.message_id, files: savedFiles });
+    postSaveStates.set(chatId, {
+      messageId: kbMsg.message_id,
+      files: savedFiles,
+    });
   }
 }
 
 // ─── Manage flow (rename / delete category & tag) ────────────────────────────
 
-async function startManageFlow(chatId: number, userId: number, action: ManageSession["action"], threadId: number | null) {
+async function startManageFlow(
+  chatId: number,
+  userId: number,
+  action: ManageSession["action"],
+  threadId: number | null,
+) {
   const tOpts = threadId ? { message_thread_id: threadId } : {};
   const isCategory = action.includes("category");
   const isRename = action.includes("rename");
@@ -913,21 +953,26 @@ async function handleManageCallback(chatId: number, data: string) {
   const isCategory = session.action.includes("category");
 
   if (data === CB.MGT_CANCEL) {
-    if (session.listMessageId) await editMessageText(chatId, session.listMessageId, "✕ Dibatalkan.", {});
+    if (session.listMessageId)
+      await editMessageText(chatId, session.listMessageId, "✕ Dibatalkan.", {});
     await clearManageSession(chatId);
     return;
   }
 
   if (data.startsWith(CB.MGT_PAGE_PREFIX)) {
     const page = Number(data.slice(CB.MGT_PAGE_PREFIX.length));
-    const items = isCategory ? await listCategories(session.userId) : await listTags(session.userId);
+    const items = isCategory
+      ? await listCategories(session.userId)
+      : await listTags(session.userId);
     const prefix = isCategory ? CB.MGT_CAT_PREFIX : CB.MGT_TAG_PREFIX;
     const isRename = session.action.includes("rename");
     const label = isRename
       ? `Pilih ${isCategory ? "kategori" : "tag"} yang ingin diubah namanya:`
       : `Pilih ${isCategory ? "kategori" : "tag"} yang ingin dihapus:`;
     if (session.listMessageId) {
-      await editMessageText(chatId, session.listMessageId, label, { reply_markup: manageListKeyboard(items, prefix, page) });
+      await editMessageText(chatId, session.listMessageId, label, {
+        reply_markup: manageListKeyboard(items, prefix, page),
+      });
     }
     session.page = page;
     await setManageSession(chatId, session);
@@ -938,7 +983,9 @@ async function handleManageCallback(chatId: number, data: string) {
   const prefix = isCategory ? CB.MGT_CAT_PREFIX : CB.MGT_TAG_PREFIX;
   if (data.startsWith(prefix)) {
     const id = data.slice(prefix.length);
-    const items = isCategory ? await listCategories(session.userId) : await listTags(session.userId);
+    const items = isCategory
+      ? await listCategories(session.userId)
+      : await listTags(session.userId);
     const item = items.find((i) => i.id === id);
     if (!item) return;
     session.selectedId = id;
@@ -946,7 +993,14 @@ async function handleManageCallback(chatId: number, data: string) {
     await setManageSession(chatId, session);
 
     if (session.action.includes("rename")) {
-      if (session.listMessageId) await editMessageText(chatId, session.listMessageId, `✏️ "${item.name}" dipilih. Ketik nama baru:`, {});
+      if (session.listMessageId) {
+        await editMessageText(
+          chatId,
+          session.listMessageId,
+          `✏️ "${item.name}" dipilih. Ketik nama baru:`,
+          {},
+        );
+      }
     } else {
       // Count affected files before showing confirm dialog
       const fileCount = isCategory
@@ -959,7 +1013,8 @@ async function handleManageCallback(chatId: number, data: string) {
           await editMessageText(
             chatId,
             session.listMessageId,
-            `❌ Kategori *"${item.name}"* tidak bisa dihapus — masih dipakai oleh ${fileCount} file.`,
+            `❌ Kategori *"${item.name}"* tidak bisa dihapus — ` +
+              `masih dipakai oleh ${fileCount} file.`,
             { parse_mode: "Markdown" },
           );
         }
@@ -967,7 +1022,8 @@ async function handleManageCallback(chatId: number, data: string) {
         return;
       }
 
-      const countNote = fileCount > 0 ? `\n_(asosiasi tag akan dihapus dari ${fileCount} file)_` : "";
+      const countNote =
+        fileCount > 0 ? `\n_(asosiasi tag akan dihapus dari ${fileCount} file)_` : "";
       if (session.listMessageId) {
         await editMessageText(
           chatId,
@@ -984,15 +1040,35 @@ async function handleManageCallback(chatId: number, data: string) {
     try {
       if (isCategory) await deleteCategory(session.selectedId);
       else await deleteTag(session.selectedId);
-      if (session.listMessageId) await editMessageText(chatId, session.listMessageId, `✅ "${session.selectedName}" berhasil dihapus.`, {});
+      if (session.listMessageId) {
+        await editMessageText(
+          chatId,
+          session.listMessageId,
+          `✅ "${session.selectedName}" berhasil dihapus.`,
+          {},
+        );
+      }
     } catch {
-      if (session.listMessageId) await editMessageText(chatId, session.listMessageId, `❌ Tidak bisa dihapus — masih ada file yang menggunakan ${isCategory ? "kategori" : "tag"} ini.`, {});
+      if (session.listMessageId) {
+        await editMessageText(
+          chatId,
+          session.listMessageId,
+          `❌ Tidak bisa dihapus — masih ada file yang menggunakan ` +
+            `${isCategory ? "kategori" : "tag"} ini.`,
+          {},
+        );
+      }
     }
     await clearManageSession(chatId);
   }
 }
 
-async function handleManageRenameInput(chatId: number, session: ManageSession, text: string, tOpts: Record<string, unknown>) {
+async function handleManageRenameInput(
+  chatId: number,
+  session: ManageSession,
+  text: string,
+  tOpts: Record<string, unknown>,
+) {
   const isCategory = session.action.includes("category");
   const newName = text.trim();
   if (!newName) {
@@ -1003,7 +1079,12 @@ async function handleManageRenameInput(chatId: number, session: ManageSession, t
     if (isCategory) await renameCategory(session.selectedId!, newName);
     else await renameTag(session.selectedId!, newName);
     if (session.listMessageId) {
-      await editMessageText(chatId, session.listMessageId, `✅ "${session.selectedName}" diubah menjadi "${newName}".`, {});
+      await editMessageText(
+        chatId,
+        session.listMessageId,
+        `✅ "${session.selectedName}" diubah menjadi "${newName}".`,
+        {},
+      );
     }
   } catch {
     await sendMessage(chatId, `❌ Nama "${newName}" sudah dipakai.`, tOpts);
@@ -1100,7 +1181,11 @@ async function startSearchFlow(chatId: number, userId: number, threadId: number 
   });
 }
 
-async function handleBrowseCategoryStep(chatId: number, data: string, cbThreadId: number | null = null) {
+async function handleBrowseCategoryStep(
+  chatId: number,
+  data: string,
+  cbThreadId: number | null = null,
+) {
   const session = await getBrowseSession(chatId);
   if (!session || session.step !== BrowseStep.AwaitingCategory) return;
   const tid = session.threadId ?? cbThreadId;
@@ -1141,10 +1226,12 @@ async function handleBrowseTagStep(chatId: number, data: string, cbThreadId: num
     session.step = BrowseStep.AwaitingEventDate;
     await setBrowseSession(chatId, session);
     await sendMessage(chatId, "📅 Filter event date (opsional):", {
-      reply_markup: { inline_keyboard: [
-        [{ text: "📅 Pilih tanggal", callback_data: CB.BDATE_PICK }],
-        [{ text: "⏭ Lewati", callback_data: CB.BDATE_SKIP }],
-      ]},
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "📅 Pilih tanggal", callback_data: CB.BDATE_PICK }],
+          [{ text: "⏭ Lewati", callback_data: CB.BDATE_SKIP }],
+        ],
+      },
       ...tOpts,
     });
     return;
@@ -1169,7 +1256,11 @@ async function handleBrowseTagStep(chatId: number, data: string, cbThreadId: num
   }
 }
 
-async function handleBrowseDateStep(chatId: number, data: string, cbThreadId: number | null = null) {
+async function handleBrowseDateStep(
+  chatId: number,
+  data: string,
+  cbThreadId: number | null = null,
+) {
   const session = await getBrowseSession(chatId);
   if (!session || session.step !== BrowseStep.AwaitingEventDate) return;
   const tid = session.threadId ?? cbThreadId;
@@ -1241,8 +1332,15 @@ async function displayBrowseResults(
   const first = results[0]!;
   const caption = buildBrowseCaption(first, session.categoryName, 0, results.length);
   const navOpts = session.source === "setfavorite"
-    ? { mode: "setfavorite" as const, isFavorite: first.isFavorite }
-    : { mode: "search" as const, isSelected: false, selectedCount: 0 };
+    ? {
+        mode: "setfavorite" as const,
+        isFavorite: first.isFavorite,
+      }
+    : {
+        mode: "search" as const,
+        isSelected: false,
+        selectedCount: 0,
+      };
   const keyboard = browseNavKeyboard(0, results.length, navOpts);
   const msg = await sendFileMessage(chatId, first.fileType, first.fileId, caption, {
     reply_markup: keyboard,
@@ -1316,7 +1414,10 @@ async function handleBrowseNav(chatId: number, data: string, cbThreadId: number 
       file.fileType,
       file.fileId,
       buildBrowseCaption(file, session.categoryName, session.currentIndex, session.results.length),
-      browseNavKeyboard(session.currentIndex, session.results.length, { mode: "setfavorite", isFavorite: file.isFavorite }),
+      browseNavKeyboard(session.currentIndex, session.results.length, {
+        mode: "setfavorite",
+        isFavorite: file.isFavorite,
+      }),
     );
     await setBrowseSession(chatId, session);
     return;
@@ -1353,7 +1454,11 @@ async function handleBrowseNav(chatId: number, data: string, cbThreadId: number 
     session.selectedIds = [];
     await setBrowseSession(chatId, session);
     if (failed.length > 0) {
-      await sendMessage(chatId, `⚠️ ${failed.length} / ${toSend.length} file gagal dikirim.`, tOpts);
+      await sendMessage(
+        chatId,
+        `⚠️ ${failed.length} / ${toSend.length} file gagal dikirim.`,
+        tOpts,
+      );
     }
     return;
   }
@@ -1369,8 +1474,15 @@ async function handleBrowseNav(chatId: number, data: string, cbThreadId: number 
   const file = session.results[newIndex]!;
   const caption = buildBrowseCaption(file, session.categoryName, newIndex, session.results.length);
   const navOpts = session.source === "setfavorite"
-    ? { mode: "setfavorite" as const, isFavorite: file.isFavorite }
-    : { mode: "search" as const, isSelected: session.selectedIds.includes(file.id), selectedCount: session.selectedIds.length };
+    ? {
+        mode: "setfavorite" as const,
+        isFavorite: file.isFavorite,
+      }
+    : {
+        mode: "search" as const,
+        isSelected: session.selectedIds.includes(file.id),
+        selectedCount: session.selectedIds.length,
+      };
   await editMessageMedia(
     chatId,
     session.browseMessageId,

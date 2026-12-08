@@ -35,10 +35,17 @@ const auth = (app: Elysia) =>
       }
     });
 
+const ERROR_STATUS: Record<string, number> = {
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  TELEGRAM_ERROR: 502,
+};
+
 function unwrap<T>(r: ServiceResult<T>, set: { status?: number | string }): T | ServiceError {
   if (r.ok) return r.value;
-  set.status =
-    r.error.code === "NOT_FOUND" ? 404 : r.error.code === "CONFLICT" ? 409 : r.error.code === "TELEGRAM_ERROR" ? 502 : 500;
+
+  set.status = ERROR_STATUS[r.error.code] ?? 500;
+
   return r.error;
 }
 
@@ -154,7 +161,8 @@ export const filesRoute = new Elysia()
 
   .patch(
     "/tags/:id",
-    async ({ params, body, userId, set }) => unwrap(await updateTag(params.id, userId!, body.name), set),
+    async ({ params, body, userId, set }) =>
+      unwrap(await updateTag(params.id, userId!, body.name), set),
     { params: t.Object({ id: t.String() }), body: t.Object({ name: t.String() }) },
   )
 

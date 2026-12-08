@@ -19,7 +19,11 @@ export async function insertCategory(
 ): Promise<string> {
   const rows = await db
     .insert(categories)
-    .values({ userId, name, threadId })
+    .values({
+      userId,
+      name,
+      threadId,
+    })
     .returning({ id: categories.id });
   return rows[0]!.id;
 }
@@ -209,12 +213,22 @@ export async function updateFileStorageRef(
 ): Promise<void> {
   await db
     .update(files)
-    .set({ storageChatId, storageMessageId, updatedAt: new Date() })
+    .set({
+      storageChatId,
+      storageMessageId,
+      updatedAt: new Date(),
+    })
     .where(eq(files.id, id));
 }
 
 export async function toggleFavorite(id: string, isFavorite: boolean): Promise<void> {
-  await db.update(files).set({ isFavorite, updatedAt: new Date() }).where(eq(files.id, id));
+  await db
+    .update(files)
+    .set({
+      isFavorite,
+      updatedAt: new Date(),
+    })
+    .where(eq(files.id, id));
 }
 
 export async function deleteFile(id: string): Promise<number> {
@@ -223,7 +237,12 @@ export async function deleteFile(id: string): Promise<number> {
 }
 
 export async function getRecentFiles(userId: number, limit = 20): Promise<FileRow[]> {
-  return db.select().from(files).where(eq(files.userId, userId)).orderBy(desc(files.createdAt)).limit(limit);
+  return db
+    .select()
+    .from(files)
+    .where(eq(files.userId, userId))
+    .orderBy(desc(files.createdAt))
+    .limit(limit);
 }
 
 export async function getFavoriteFiles(userId: number): Promise<FileRow[]> {
@@ -275,19 +294,38 @@ export async function getStats(userId: number): Promise<{
   last30Days: number;
 }> {
   const now = new Date();
-  const d7 = new Date(now); d7.setDate(d7.getDate() - 7);
-  const d30 = new Date(now); d30.setDate(d30.getDate() - 30);
+  const d7 = new Date(now);
+  d7.setDate(d7.getDate() - 7);
+
+  const d30 = new Date(now);
+  d30.setDate(d30.getDate() - 30);
 
   const [[totalFilesRow], [totalCatsRow], [totalTagsRow], byType, [last7Row], [last30Row]] =
     await Promise.all([
-      db.select({ count: sql<number>`count(*)::int` }).from(files).where(eq(files.userId, userId)),
-      db.select({ count: sql<number>`count(*)::int` }).from(categories).where(eq(categories.userId, userId)),
-      db.select({ count: sql<number>`count(*)::int` }).from(tags).where(eq(tags.userId, userId)),
-      db.select({ fileType: files.fileType, count: sql<number>`count(*)::int` })
-        .from(files).where(eq(files.userId, userId)).groupBy(files.fileType),
-      db.select({ count: sql<number>`count(*)::int` }).from(files)
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(files)
+        .where(eq(files.userId, userId)),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(categories)
+        .where(eq(categories.userId, userId)),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(tags)
+        .where(eq(tags.userId, userId)),
+      db
+        .select({ fileType: files.fileType, count: sql<number>`count(*)::int` })
+        .from(files)
+        .where(eq(files.userId, userId))
+        .groupBy(files.fileType),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(files)
         .where(and(eq(files.userId, userId), gte(files.createdAt, d7))),
-      db.select({ count: sql<number>`count(*)::int` }).from(files)
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(files)
         .where(and(eq(files.userId, userId), gte(files.createdAt, d30))),
     ]);
 

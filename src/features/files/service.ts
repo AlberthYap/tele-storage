@@ -50,6 +50,7 @@ export async function ingestFile(args: {
   const { tagIds, ...fileArgs } = args;
   const id = await insertFile(fileArgs);
   if (id) await attachTags(id, tagIds);
+
   return id; // null = duplicate; file was already ingested
 }
 
@@ -69,16 +70,19 @@ export async function listFiles(args: {
   offset: number;
 }): Promise<{ items: FileInfo[] }> {
   const rows = await searchFiles(args);
+
   return { items: rows.map(toFileInfo) };
 }
 
 export async function listRecent(userId: number, limit = 20): Promise<{ items: FileInfo[] }> {
   const rows = await getRecentFiles(userId, limit);
+
   return { items: rows.map(toFileInfo) };
 }
 
 export async function listFavorites(userId: number): Promise<{ items: FileInfo[] }> {
   const rows = await getFavoriteFiles(userId);
+
   return { items: rows.map(toFileInfo) };
 }
 
@@ -88,9 +92,15 @@ export async function getStatistics(userId: number) {
 
 export async function getFileDetail(id: string): Promise<ServiceResult<FileDetail>> {
   const row = await getFileById(id);
-  if (!row) return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
+  if (!row) {
+    return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
+  }
   const fileTags = await getTagsForFile(id);
-  return { ok: true, value: { ...toFileInfo(row), tags: fileTags } };
+
+  return {
+    ok: true,
+    value: { ...toFileInfo(row), tags: fileTags },
+  };
 }
 
 // ─── Resend ───────────────────────────────────────────────────────────────────
@@ -100,14 +110,20 @@ export async function resendFile(
   toChatId: number,
 ): Promise<ServiceResult<{ messageId: number }>> {
   const row = await getFileById(id);
-  if (!row) return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
+  if (!row) {
+    return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
+  }
   if (!row.storageChatId || !row.storageMessageId) {
     return { ok: false, error: { code: "NOT_FOUND", message: "storage ref belum ada" } };
   }
 
   try {
     const sent = await copyMessage(toChatId, Number(row.storageChatId), row.storageMessageId);
-    return { ok: true, value: { messageId: sent.message_id } };
+
+    return {
+      ok: true,
+      value: { messageId: sent.message_id },
+    };
   } catch (e) {
     return { ok: false, error: { code: "TELEGRAM_ERROR", message: (e as Error).message } };
   }
@@ -117,18 +133,29 @@ export async function resendFile(
 
 export async function setFavorite(id: string, isFavorite: boolean): Promise<ServiceResult<true>> {
   const row = await getFileById(id);
-  if (!row) return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
+  if (!row) {
+    return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
+  }
   await toggleFavorite(id, isFavorite);
-  return { ok: true, value: true };
+
+  return {
+    ok: true,
+    value: true,
+  };
 }
 
 // ─── Delete ───────────────────────────────────────────────────────────────────
 
 export async function removeFile(id: string): Promise<ServiceResult<true>> {
   const count = await deleteFile(id);
-  if (count === 0)
+  if (count === 0) {
     return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
-  return { ok: true, value: true };
+  }
+
+  return {
+    ok: true,
+    value: true,
+  };
 }
 
 // ─── Categories ───────────────────────────────────────────────────────────────
@@ -144,7 +171,11 @@ export async function createCategory(
 ): Promise<ServiceResult<{ id: string }>> {
   try {
     const id = await insertCategory(userId, name.trim(), threadId);
-    return { ok: true, value: { id } };
+
+    return {
+      ok: true,
+      value: { id },
+    };
   } catch {
     return { ok: false, error: { code: "CONFLICT", message: "kategori sudah ada" } };
   }
@@ -156,9 +187,18 @@ export async function getOrCreateTagByName(
 ): Promise<{ id: string; name: string }> {
   const slug = name.toLowerCase().replace(/\s+/g, "-");
   const existing = await getTagByName(userId, slug);
-  if (existing) return { id: existing.id, name: existing.name };
+  if (existing) {
+    return {
+      id: existing.id,
+      name: existing.name,
+    };
+  }
   const id = await insertTag(userId, slug);
-  return { id, name: slug };
+
+  return {
+    id,
+    name: slug,
+  };
 }
 
 export async function getOrCreateCategoryByThread(
@@ -167,17 +207,32 @@ export async function getOrCreateCategoryByThread(
   topicName: string,
 ): Promise<{ id: string; name: string }> {
   const existing = await getCategoryByThreadId(userId, threadId);
-  if (existing) return { id: existing.id, name: existing.name };
+  if (existing) {
+    return {
+      id: existing.id,
+      name: existing.name,
+    };
+  }
   const id = await insertCategory(userId, topicName, threadId);
-  return { id, name: topicName };
+
+  return {
+    id,
+    name: topicName,
+  };
 }
 
 export async function updateCategory(id: string, name: string): Promise<ServiceResult<true>> {
   const row = await getCategoryById(id);
-  if (!row) return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
+  if (!row) {
+    return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
+  }
   try {
     await renameCategory(id, name.trim());
-    return { ok: true, value: true };
+
+    return {
+      ok: true,
+      value: true,
+    };
   } catch {
     return { ok: false, error: { code: "CONFLICT", message: "nama kategori sudah dipakai" } };
   }
@@ -185,7 +240,9 @@ export async function updateCategory(id: string, name: string): Promise<ServiceR
 
 export async function removeCategory(id: string): Promise<ServiceResult<true>> {
   const row = await getCategoryById(id);
-  if (!row) return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
+  if (!row) {
+    return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
+  }
   const fileCount = await countFilesByCategory(id);
   if (fileCount > 0) {
     return {
@@ -194,7 +251,11 @@ export async function removeCategory(id: string): Promise<ServiceResult<true>> {
     };
   }
   await deleteCategory(id);
-  return { ok: true, value: true };
+
+  return {
+    ok: true,
+    value: true,
+  };
 }
 
 export async function listCategoriesWithCount(userId: number) {
@@ -213,7 +274,11 @@ export async function createTag(
 ): Promise<ServiceResult<{ id: string }>> {
   try {
     const id = await insertTag(userId, name.trim().toLowerCase());
-    return { ok: true, value: { id } };
+
+    return {
+      ok: true,
+      value: { id },
+    };
   } catch {
     return { ok: false, error: { code: "CONFLICT", message: "tag sudah ada" } };
   }
@@ -234,7 +299,11 @@ export async function updateTag(
   }
   try {
     await renameTag(id, name.trim().toLowerCase());
-    return { ok: true, value: true };
+
+    return {
+      ok: true,
+      value: true,
+    };
   } catch {
     return { ok: false, error: { code: "CONFLICT", message: "nama tag sudah dipakai" } };
   }
@@ -246,7 +315,11 @@ export async function removeTag(id: string, userId: number): Promise<ServiceResu
     return { ok: false, error: { code: "NOT_FOUND", message: "tag tidak ditemukan" } };
   }
   await deleteTag(id);
-  return { ok: true, value: true };
+
+  return {
+    ok: true,
+    value: true,
+  };
 }
 
 export { updateCategoryThreadId } from "./queries";

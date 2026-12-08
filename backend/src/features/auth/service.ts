@@ -25,7 +25,11 @@ async function issueTokenPair(userId: number): Promise<TokenPair> {
     signToken(userId, "refresh", REFRESH_TTL, jti),
   ]);
   await trackRefreshJti(jti, userId);
-  return { accessToken, refreshToken };
+
+  return {
+    accessToken,
+    refreshToken,
+  };
 }
 
 export async function login(code: string): Promise<TokenPair | "RATE_LIMITED" | null> {
@@ -33,6 +37,7 @@ export async function login(code: string): Promise<TokenPair | "RATE_LIMITED" | 
   if (!allowed) return "RATE_LIMITED";
   const userId = await consumeLoginCode(code);
   if (!userId) return null;
+
   return issueTokenPair(userId);
 }
 
@@ -47,6 +52,7 @@ export async function refresh(refreshToken: string): Promise<TokenPair | null> {
   if (!payload.jti) return null;
   const userId = await consumeRefreshJti(payload.jti);
   if (!userId) return null; // already used or revoked
+
   return issueTokenPair(userId);
 }
 
@@ -62,6 +68,7 @@ export async function logout(refreshToken: string): Promise<void> {
 export async function verifyAccessToken(token: string): Promise<number | null> {
   try {
     const { userId } = await verifyToken(token, "access");
+
     return userId;
   } catch {
     return null;

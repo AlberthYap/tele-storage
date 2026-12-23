@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll, afterAll, afterEach } from "bun:test";
+import { describe, test, expect, beforeAll, afterAll, afterEach, beforeEach } from "bun:test";
 import { eq } from "drizzle-orm";
 import { app } from "../../app";
 import { db } from "../../shared/db";
@@ -56,6 +56,76 @@ describe("files HTTP routes — auth guard", () => {
 });
 
 describe("categories HTTP routes", () => {
+  // Category create/rename also syncs a forum topic in the storage group, so the Bot API is
+  // stubbed here: these tests must never create real topics.
+  const originalFetch = globalThis.fetch;
+  const originalChatId = process.env.STORAGE_CHAT_ID;
+  let botCalls: { method: string; body: Record<string, unknown> }[] = [];
+  let failTopics = false;
+
+  beforeEach(() => {
+    botCalls = [];
+    failTopics = false;
+    process.env.STORAGE_CHAT_ID = "-1009999";
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      const method = String(url).split("/").pop()!;
+      botCalls.push({ method, body: JSON.parse(String(init?.body ?? "{}")) });
+      if (failTopics) {
+        return new Response(JSON.stringify({ ok: false, description: "not enough rights" }));
+      }
+      const result = method === "createForumTopic" ? { message_thread_id: 4242, name: "x" } : true;
+      return new Response(JSON.stringify({ ok: true, result }));
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    process.env.STORAGE_CHAT_ID = originalChatId;
+  });
+
+  test("create makes a forum topic and rename renames it", async () => {
+    const create = await authedReq("POST", "/categories", accessToken, { name: "  Topic Cat " });
+    expect(create.status).toBe(200);
+    const body = (await create.json()) as { id: string; threadId: number; topic: string };
+    expect(body).toMatchObject({ threadId: 4242, topic: "created" });
+    expect(botCalls[0]).toMatchObject({
+      method: "createForumTopic",
+      body: { chat_id: -1009999, name: "Topic Cat" },
+    });
+    const [row] = await db.select().from(categories).where(eq(categories.id, body.id));
+    expect(row!.threadId).toBe(4242);
+
+    const rename = await authedReq("PATCH", `/categories/${body.id}`, accessToken, {
+      name: "Topic Cat 2",
+    });
+    expect(rename.status).toBe(200);
+    expect(botCalls[1]).toMatchObject({
+      method: "editForumTopic",
+      body: { chat_id: -1009999, message_thread_id: 4242, name: "Topic Cat 2" },
+    });
+  });
+
+  test("still creates the category when the topic cannot be made", async () => {
+    failTopics = true;
+    const create = await authedReq("POST", "/categories", accessToken, { name: "No Rights Cat" });
+    expect(create.status).toBe(200);
+    const body = (await create.json()) as { id: string; threadId: number | null; topic: string };
+    expect(body).toMatchObject({ threadId: null, topic: "failed" });
+
+    const rename = await authedReq("PATCH", `/categories/${body.id}`, accessToken, {
+      name: "No Rights Cat 2",
+    });
+    expect(rename.status).toBe(200);
+  });
+
+  test("duplicate name makes no topic", async () => {
+    await authedReq("POST", "/categories", accessToken, { name: "Dup Cat" });
+    botCalls = [];
+    const dup = await authedReq("POST", "/categories", accessToken, { name: "Dup Cat" });
+    expect(dup.status).toBe(409);
+    expect(botCalls).toEqual([]);
+  });
+
   test("create, list, rename, delete round-trip through real HTTP", async () => {
     const token = accessToken;
 

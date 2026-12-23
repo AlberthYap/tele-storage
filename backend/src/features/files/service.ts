@@ -25,8 +25,11 @@ import {
   getCategoryWithCount,
   getTagWithCount,
   getStats,
+  updateCategoryThreadId,
+  getCategoryById,
 } from "./queries";
-import { copyMessage, downloadFile } from "../../lib/telegram";
+import { copyMessage, downloadFile, createForumTopic, editForumTopic } from "../../lib/telegram";
+import { logger } from "../../lib/logger";
 import type { ServiceResult, FileInfo, FileDetail } from "./types";
 
 const PG_UNIQUE_VIOLATION = "23505";
@@ -240,6 +243,68 @@ export async function createCategory(
   }
 }
 
+// Every category gets a forum topic in the storage group so saved files land in their own topic.
+// Topic sync is best-effort: a missing STORAGE_CHAT_ID or a bot without Manage Topics must not
+// block the category itself, so failures are logged and reported back instead of thrown.
+function storageChatId(): number | null {
+  const id = Number(process.env.STORAGE_CHAT_ID);
+  return Number.isFinite(id) && id !== 0 ? id : null;
+}
+
+export type TopicStatus = "created" | "failed" | "disabled";
+
+// Creates the forum topic for a category and links it. Returns the threadId, or null.
+export async function createCategoryTopic(
+  categoryId: string,
+  name: string,
+): Promise<number | null> {
+  const groupId = storageChatId();
+  if (!groupId) return null;
+  try {
+    const topic = await createForumTopic(groupId, name);
+    await updateCategoryThreadId(categoryId, topic.message_thread_id);
+    return topic.message_thread_id;
+  } catch (err) {
+    logger.error({ err, categoryId }, "createForumTopic error");
+    return null;
+  }
+}
+
+async function renameCategoryTopic(threadId: number | null, name: string): Promise<void> {
+  const groupId = storageChatId();
+  if (!groupId || !threadId) return;
+  try {
+    await editForumTopic(groupId, threadId, name);
+  } catch (err) {
+    // "TOPIC_NOT_MODIFIED" (same name) or a topic deleted by hand in Telegram — the DB rename stands.
+    logger.warn({ err, threadId }, "editForumTopic error");
+  }
+}
+
+// For callers that renamed a category directly (the bot's manage flow) and need the topic to follow.
+export async function syncCategoryTopicName(categoryId: string, name: string): Promise<void> {
+  const row = await getCategoryById(categoryId);
+  if (row) await renameCategoryTopic(row.threadId, name);
+}
+
+// Creates a category together with its forum topic — the web counterpart of the bot's /newcategory.
+export async function createCategoryWithTopic(
+  userId: number,
+  name: string,
+): Promise<ServiceResult<{ id: string; threadId: number | null; topic: TopicStatus }>> {
+  const trimmed = name.trim();
+  const result = await createCategory(userId, trimmed);
+  if (!result.ok) return result;
+  if (!storageChatId()) {
+    return { ok: true, value: { id: result.value.id, threadId: null, topic: "disabled" } };
+  }
+  const threadId = await createCategoryTopic(result.value.id, trimmed);
+  return {
+    ok: true,
+    value: { id: result.value.id, threadId, topic: threadId ? "created" : "failed" },
+  };
+}
+
 export async function getOrCreateTagByName(
   userId: number,
   name: string,
@@ -274,15 +339,16 @@ export async function updateCategory(
   }
   try {
     await renameCategory(id, name.trim());
-
-    return {
-      ok: true,
-      value: true,
-    };
   } catch (err) {
     if (pgErrorCode(err) !== PG_UNIQUE_VIOLATION) throw err;
     return { ok: false, error: { code: "CONFLICT", message: "nama kategori sudah dipakai" } };
   }
+  await renameCategoryTopic(row.threadId, name.trim());
+
+  return {
+    ok: true,
+    value: true,
+  };
 }
 
 export async function removeCategory(id: string, userId: number): Promise<ServiceResult<true>> {
@@ -376,8 +442,6 @@ export async function removeTag(id: string, userId: number): Promise<ServiceResu
     value: true,
   };
 }
-
-export { updateCategoryThreadId } from "./queries";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

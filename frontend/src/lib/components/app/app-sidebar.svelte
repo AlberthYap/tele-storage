@@ -65,7 +65,10 @@
 		<nav aria-label="Navigasi vault">
 			<Sidebar.Menu class="gap-1">
 				{#each items as item (item.title)}
-					{@const active = page.url.pathname === item.url}
+					{@const active =
+						item.url === '/'
+							? page.url.pathname === '/'
+							: page.url.pathname === item.url || page.url.pathname.startsWith(`${item.url}/`)}
 					<Sidebar.MenuItem>
 						<Sidebar.MenuButton isActive={active} class={itemClass}>
 							{#snippet child({ props })}

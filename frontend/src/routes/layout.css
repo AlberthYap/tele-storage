@@ -82,7 +82,7 @@
 	--favorite: #ffb599;
 	--tertiary: #ffb2bd;
 	--placeholder: #889487;
-	--chart-1: #79db8d;
+	--chart-1: #3fa65c; /* darker than primary: validated for marks on the dark surface */
 	--chart-2: #ffb599;
 	--chart-3: #ffb2bd;
 	--chart-4: #15803d;

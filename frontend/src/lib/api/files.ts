@@ -27,8 +27,8 @@ export function getRecent(limit = 20): Promise<{ items: FileInfo[] }> {
 	return api.get(`/files/recent?limit=${limit}`);
 }
 
-export function getFavorites(): Promise<{ items: FileInfo[] }> {
-	return api.get('/files/favorites');
+export function getFavorites(limit = 20): Promise<{ items: FileInfo[] }> {
+	return api.get(`/files/favorites?limit=${limit}`);
 }
 
 export function getFileDetail(id: string): Promise<FileDetail> {
@@ -51,7 +51,15 @@ export function getCategories(): Promise<CategoryInfo[]> {
 	return api.get('/categories');
 }
 
-export function createCategory(name: string): Promise<{ id: string }> {
+// `topic` reports the matching forum topic in the Telegram storage group: "disabled" when the
+// backend has no storage group configured, "failed" when the bot could not create it.
+export type CreatedCategory = {
+	id: string;
+	threadId: number | null;
+	topic: 'created' | 'failed' | 'disabled';
+};
+
+export function createCategory(name: string): Promise<CreatedCategory> {
 	return api.post('/categories', { name });
 }
 

@@ -7,7 +7,8 @@ export {
   createTag,
   getOrCreateCategoryByThread,
   getOrCreateTagByName,
-  updateCategoryThreadId,
+  createCategoryTopic,
+  syncCategoryTopicName,
 } from "./service";
 export {
   getFileByUniqueId,

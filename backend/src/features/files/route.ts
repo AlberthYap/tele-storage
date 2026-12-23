@@ -7,7 +7,7 @@ import {
   setFavorite,
   removeFile,
   listCategoriesWithCount,
-  createCategory,
+  createCategoryWithTopic,
   updateCategory,
   removeCategory,
   listTagsWithCount,
@@ -165,7 +165,7 @@ export const filesRoute = new Elysia()
 
   .post(
     "/categories",
-    async ({ body, userId, set }) => unwrap(await createCategory(userId!, body.name), set),
+    async ({ body, userId, set }) => unwrap(await createCategoryWithTopic(userId!, body.name), set),
     { body: nameBody },
   )
 

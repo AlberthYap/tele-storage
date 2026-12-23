@@ -6,7 +6,8 @@ import {
   createTag,
   getOrCreateCategoryByThread,
   getOrCreateTagByName,
-  updateCategoryThreadId,
+  createCategoryTopic,
+  syncCategoryTopicName,
   getFileByUniqueId,
   toggleFavorite,
   searchFiles,
@@ -61,7 +62,6 @@ import {
   editMessageText,
   editMessageReplyMarkup,
   copyMessage,
-  createForumTopic,
   sendFileMessage,
   editMessageMedia,
   deleteMessage,
@@ -601,7 +601,7 @@ export async function handleText(
       return;
     }
     // Best-effort: create forum topic in storage group, errors are logged but don't block upload.
-    await tryCreateForumTopic(result.value.id, text);
+    await createCategoryTopic(result.value.id, text);
     session.categoryId = result.value.id;
     session.categoryName = text;
     session.step = UploadStep.AwaitingTags;
@@ -817,21 +817,6 @@ export async function handleText(
   }
 }
 
-// Creates a forum topic in the storage group and links it to the category.
-// Returns the threadId on success, null if STORAGE_CHAT_ID is not set or topic creation fails.
-async function tryCreateForumTopic(categoryId: string, name: string): Promise<number | null> {
-  const groupId = STORAGE_CHAT_ID();
-  if (!groupId) return null;
-  try {
-    const topic = await createForumTopic(groupId, name);
-    await updateCategoryThreadId(categoryId, topic.message_thread_id);
-    return topic.message_thread_id;
-  } catch (err) {
-    logger.error({ err }, "createForumTopic error");
-    return null;
-  }
-}
-
 async function handleNewCategory(
   chatId: number,
   userId: number,
@@ -851,7 +836,7 @@ async function handleNewCategory(
     return;
   }
 
-  const threadId = await tryCreateForumTopic(result.value.id, name);
+  const threadId = await createCategoryTopic(result.value.id, name);
   if (threadId) {
     // Announce in the new topic, and always confirm to whoever ran the command — when it was
     // typed in a private chat, the storage-group post alone left the user with no reply.
@@ -1207,8 +1192,10 @@ async function handleManageRenameInput(
     return;
   }
   try {
-    if (isCategory) await renameCategory(session.selectedId!, newName);
-    else await renameTag(session.selectedId!, newName);
+    if (isCategory) {
+      await renameCategory(session.selectedId!, newName);
+      await syncCategoryTopicName(session.selectedId!, newName);
+    } else await renameTag(session.selectedId!, newName);
     if (session.listMessageId) {
       await editMessageText(
         chatId,

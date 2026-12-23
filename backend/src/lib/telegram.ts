@@ -120,6 +120,14 @@ export async function createForumTopic(
   return call("createForumTopic", { chat_id: chatId, name });
 }
 
+export async function editForumTopic(
+  chatId: number,
+  threadId: number,
+  name: string,
+): Promise<void> {
+  await call("editForumTopic", { chat_id: chatId, message_thread_id: threadId, name });
+}
+
 export async function copyMessage(
   toChatId: number,
   fromChatId: number,

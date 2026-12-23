@@ -1,15 +1,15 @@
 <script lang="ts">
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import { onMount, onDestroy } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
 	import * as Select from '$lib/components/ui/select/index.js';
-	import { Skeleton } from '$lib/components/ui/skeleton/index.js';
-	import FileCard from '$lib/components/app/file-card.svelte';
-	import { searchFiles, getCategories, getTags, setFavorite, resendFile } from '$lib/api/files';
-	import { ApiError } from '$lib/api/client';
-	import type { CategoryInfo, FileInfo, TagInfo } from '$lib/api/types';
+	import FileGrid from '$lib/components/app/file-grid.svelte';
+	import FileGridSkeleton from '$lib/components/app/file-grid-skeleton.svelte';
+	import PageHeader from '$lib/components/app/page-header.svelte';
+	import StatusMessage from '$lib/components/app/status-message.svelte';
+	import { searchFiles, getCategories, getTags } from '$lib/api/files';
+	import { FileList } from '$lib/file-list.svelte';
+	import type { CategoryInfo, TagInfo } from '$lib/api/types';
 
-	let items = $state<FileInfo[]>([]);
 	let categories = $state<CategoryInfo[]>([]);
 	let tags = $state<TagInfo[]>([]);
 	let q = $state('');
@@ -18,8 +18,8 @@
 	let quickFilter = $state<'all' | 'favorites'>('all');
 	let searchInput = $state<HTMLInputElement | null>(null);
 	let loading = $state(true);
-	let error = $state<string | null>(null);
-	let notice = $state<string | null>(null);
+	// In the Favorites view an unfavorited file no longer matches the filter.
+	const list = new FileList({ removeOnUnfavorite: () => quickFilter === 'favorites' });
 	let searchTimer: ReturnType<typeof setTimeout>;
 	onDestroy(() => clearTimeout(searchTimer));
 
@@ -31,7 +31,7 @@
 
 	async function load() {
 		const seq = ++loadSeq;
-		error = null;
+		list.error = null;
 		try {
 			const data = await searchFiles({
 				q: q || undefined,
@@ -39,9 +39,9 @@
 				tagIds: tagId ? [tagId] : undefined,
 				favorite: quickFilter === 'favorites' || undefined
 			});
-			if (seq === loadSeq) items = data.items;
+			if (seq === loadSeq) list.items = data.items;
 		} catch {
-			if (seq === loadSeq) error = 'Gagal memuat data. Coba lagi.';
+			if (seq === loadSeq) list.error = 'Gagal memuat data. Coba lagi.';
 		} finally {
 			if (seq === loadSeq) loading = false;
 		}
@@ -73,40 +73,6 @@
 		searchInput?.focus();
 	}
 
-	const pendingFavorite = new SvelteSet<string>();
-
-	async function handleToggleFavorite(file: FileInfo) {
-		if (pendingFavorite.has(file.id)) return;
-		pendingFavorite.add(file.id);
-		const prev = file.isFavorite;
-		const next = !prev;
-		items = items.map((i) => (i.id === file.id ? { ...i, isFavorite: next } : i));
-		try {
-			await setFavorite(file.id, next);
-			// In the Favorites view an unfavorited file no longer matches the filter.
-			if (!next && quickFilter === 'favorites') items = items.filter((i) => i.id !== file.id);
-		} catch {
-			items = items.map((i) => (i.id === file.id ? { ...i, isFavorite: prev } : i));
-			error = 'Gagal mengubah favorit. Coba lagi.';
-		} finally {
-			pendingFavorite.delete(file.id);
-		}
-	}
-
-	async function handleResend(file: FileInfo) {
-		error = null;
-		notice = null;
-		try {
-			await resendFile(file.id);
-			notice = `"${file.fileName}" dikirim ulang ke Telegram.`;
-		} catch (err) {
-			error =
-				err instanceof ApiError && err.code === 'TELEGRAM_ERROR'
-					? 'Gagal mengirim ulang ke Telegram. Coba lagi.'
-					: 'Gagal mengirim ulang file.';
-		}
-	}
-
 	onMount(async () => {
 		loading = true;
 		// Load filters and files independently: a failing /tags must not hide the file list.
@@ -115,7 +81,7 @@
 		if (t.status === 'fulfilled') tags = t.value;
 		await load();
 		if (c.status === 'rejected' || t.status === 'rejected') {
-			error = 'Gagal memuat kategori/tag. Coba lagi.';
+			list.error = 'Gagal memuat kategori/tag. Coba lagi.';
 		}
 	});
 </script>
@@ -148,21 +114,8 @@
 	</div>
 
 	<section class="flex flex-col gap-4">
-		<div class="flex flex-wrap items-center justify-between gap-2">
-			<div class="flex items-baseline gap-2">
-				<h1
-					class="text-[28px] leading-[34px] font-bold tracking-tight sm:text-4xl sm:leading-[42px]"
-				>
-					Search Files
-				</h1>
-				{#if !loading}
-					<span class="font-mono text-[13px] text-muted-foreground tabular-nums">
-						{items.length} item
-					</span>
-				{/if}
-			</div>
-
-			<div class="flex flex-wrap items-center gap-2">
+		<PageHeader title="Search Files" count={loading ? undefined : list.items.length}>
+			{#snippet actions()}
 				<Select.Root type="single" bind:value={categoryId} onValueChange={onFilterChange}>
 					<Select.Trigger class="h-9 min-w-[150px] rounded-md bg-card" aria-label="Filter kategori">
 						{categories.find((c) => c.id === categoryId)?.name ?? 'Semua kategori'}
@@ -188,8 +141,8 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
-			</div>
-		</div>
+			{/snippet}
+		</PageHeader>
 
 		<div class="flex flex-wrap items-center gap-2" role="group" aria-label="Filter cepat">
 			{#each [{ key: 'all', label: 'Semua file' }, { key: 'favorites', label: 'Favorit' }] as const as chip (chip.key)}
@@ -210,26 +163,12 @@
 		</div>
 	</section>
 
-	{#if error}
-		<p class="text-sm text-destructive" role="alert">{error}</p>
-	{:else if notice}
-		<p class="text-sm text-muted-foreground" role="status">{notice}</p>
-	{/if}
+	<StatusMessage error={list.error} notice={list.notice} />
 
 	<section aria-label="Daftar file">
 		{#if loading}
-			<div class="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
-				{#each Array(8) as _, i (i)}
-					<div class="overflow-hidden rounded-lg border bg-card">
-						<Skeleton class="aspect-[4/3] w-full rounded-none" />
-						<div class="flex flex-col gap-2 p-4">
-							<Skeleton class="h-5 w-3/4" />
-							<Skeleton class="h-3 w-1/2" />
-						</div>
-					</div>
-				{/each}
-			</div>
-		{:else if items.length === 0}
+			<FileGridSkeleton />
+		{:else if list.items.length === 0}
 			<p class="py-12 text-center text-sm text-muted-foreground">
 				{quickFilter === 'favorites'
 					? 'Belum ada file favorit yang cocok.'
@@ -238,18 +177,7 @@
 						: 'Belum ada file. Kirim file ke bot Telegram dulu.'}
 			</p>
 		{:else}
-			<div
-				class="grid grid-cols-1 items-stretch gap-4 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4"
-			>
-				{#each items as file (file.id)}
-					<FileCard
-						{file}
-						categoryName={categoryName(file.categoryId)}
-						onToggleFavorite={handleToggleFavorite}
-						onResend={handleResend}
-					/>
-				{/each}
-			</div>
+			<FileGrid {list} {categoryName} />
 		{/if}
 	</section>
 </div>

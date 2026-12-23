@@ -1,6 +1,12 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { ApiError } from '$lib/api/client';
-import { resendFile, setFavorite, type FilePage } from '$lib/api/files';
+import {
+	MAX_BULK_RESEND,
+	resendFile,
+	resendFiles,
+	setFavorite,
+	type FilePage
+} from '$lib/api/files';
 import type { FileInfo } from '$lib/api/types';
 
 export const PAGE_SIZE = 30;
@@ -21,6 +27,11 @@ export class FileList {
 
 	hasMore = $derived(this.total !== null && this.items.length < this.total);
 
+	/** Selection mode: cards toggle selection instead of opening, for a bulk send to Telegram. */
+	selecting = $state(false);
+	selected = new SvelteSet<string>();
+	sending = $state(false);
+
 	private pendingFavorite = new SvelteSet<string>();
 	private fetchPage: PageFetcher | null = null;
 	// Bumped by every reset(): a slow response for an older query must not land in a newer one.
@@ -33,6 +44,8 @@ export class FileList {
 	reset = async (fetchPage: PageFetcher, errorMessage = 'Gagal memuat file. Coba lagi.') => {
 		const seq = ++this.seq;
 		this.fetchPage = fetchPage;
+		// A new query hides the old results; never bulk-send files that are no longer on screen.
+		this.selected.clear();
 		this.loading = true;
 		this.loadingMore = false;
 		this.error = null;
@@ -79,6 +92,55 @@ export class FileList {
 		const before = this.items.length;
 		this.items = this.items.filter((i) => i.id !== id);
 		if (this.total !== null && this.items.length < before) this.total -= 1;
+	};
+
+	startSelecting = () => {
+		this.selecting = true;
+		this.notice = null;
+		this.error = null;
+	};
+
+	stopSelecting = () => {
+		this.selecting = false;
+		this.selected.clear();
+	};
+
+	toggleSelect = (id: string) => {
+		if (this.selected.has(id)) {
+			this.selected.delete(id);
+		} else if (this.selected.size >= MAX_BULK_RESEND) {
+			this.error = `Maksimal ${MAX_BULK_RESEND} file sekali kirim.`;
+		} else {
+			this.selected.add(id);
+		}
+	};
+
+	/** Selects every loaded file, up to the bulk limit. */
+	selectAllLoaded = () => {
+		for (const item of this.items) {
+			if (this.selected.size >= MAX_BULK_RESEND) break;
+			this.selected.add(item.id);
+		}
+	};
+
+	sendSelected = async () => {
+		if (this.sending || this.selected.size === 0) return;
+		this.sending = true;
+		this.error = null;
+		this.notice = null;
+		try {
+			const r = await resendFiles([...this.selected]);
+			const skipped = r.requested - r.sent;
+			this.notice =
+				skipped > 0
+					? `${r.sent} dari ${r.requested} file dikirim ke Telegram; ${skipped} tidak bisa dikirim.`
+					: `${r.sent} file dikirim ke Telegram.`;
+			this.stopSelecting();
+		} catch {
+			this.error = 'Gagal mengirim file ke Telegram. Coba lagi.';
+		} finally {
+			this.sending = false;
+		}
 	};
 
 	toggleFavorite = async (file: FileInfo) => {

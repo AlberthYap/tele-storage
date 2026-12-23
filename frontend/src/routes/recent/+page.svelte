@@ -4,6 +4,8 @@
 	import FileGridSkeleton from '$lib/components/app/file-grid-skeleton.svelte';
 	import LoadMore from '$lib/components/app/load-more.svelte';
 	import PageHeader from '$lib/components/app/page-header.svelte';
+	import SelectButton from '$lib/components/app/select-button.svelte';
+	import SelectionBar from '$lib/components/app/selection-bar.svelte';
 	import StatusMessage from '$lib/components/app/status-message.svelte';
 	import { searchFiles } from '$lib/api/files';
 	import { loadCategoryNames } from '$lib/file-page';
@@ -64,7 +66,11 @@
 		count={list.loading ? undefined : (list.total ?? undefined)}
 		countLabel="file"
 		description="Semua upload, terbaru di atas, dikelompokkan per hari."
-	/>
+	>
+		{#snippet actions()}
+			<SelectButton {list} />
+		{/snippet}
+	</PageHeader>
 
 	<StatusMessage error={list.error} notice={list.notice} />
 
@@ -88,4 +94,6 @@
 		{/each}
 		<LoadMore {list} />
 	{/if}
+
+	<SelectionBar {list} />
 </div>

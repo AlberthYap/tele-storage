@@ -6,6 +6,7 @@
 	import MusicIcon from '@lucide/svelte/icons/music';
 	import StarIcon from '@lucide/svelte/icons/star';
 	import SendIcon from '@lucide/svelte/icons/send';
+	import CheckIcon from '@lucide/svelte/icons/check';
 	import { resolve } from '$app/paths';
 	import { fmtSize } from '$lib/api/files';
 	import { loadThumbnail, peekThumbnail } from '$lib/thumbnail-cache';
@@ -17,12 +18,19 @@
 		file,
 		categoryName,
 		onToggleFavorite,
-		onResend
+		onResend,
+		selecting = false,
+		selected = false,
+		onToggleSelect
 	}: {
 		file: FileInfo;
 		categoryName?: string;
 		onToggleFavorite: (file: FileInfo) => void;
 		onResend: (file: FileInfo) => Promise<void>;
+		/** Selection mode: the whole card toggles selection instead of opening the detail page. */
+		selecting?: boolean;
+		selected?: boolean;
+		onToggleSelect?: (file: FileInfo) => void;
 	} = $props();
 
 	const Icon = $derived(
@@ -138,6 +146,8 @@
 <!-- The title link's ::after covers the card so the whole card opens the detail page, while the
      favorite / resend buttons sit above it (z-10) instead of being nested inside the <a>. -->
 <article
+	class:ring-2={selected}
+	class:ring-primary={selected}
 	class="group relative flex h-full animate-in flex-col overflow-hidden rounded-lg border bg-card transition-colors duration-150 ease-out fade-in hover:border-border-strong motion-reduce:animate-none"
 >
 	<div bind:this={mediaEl} class="relative aspect-[4/3] w-full overflow-hidden bg-secondary">
@@ -241,4 +251,26 @@
 			</div>
 		</footer>
 	</div>
+	{#if selecting}
+		<!-- Above the title link (::after) and the action buttons (z-10), so any click selects. -->
+		<button
+			type="button"
+			class="absolute inset-0 z-20 rounded-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+			onclick={() => onToggleSelect?.(file)}
+			aria-pressed={selected}
+			aria-label="{selected ? 'Batal pilih' : 'Pilih'} {file.fileName}"
+		>
+			<span
+				class={[
+					'absolute top-3 left-3 flex size-6 items-center justify-center rounded-full border-2 shadow-sm transition-colors duration-150',
+					selected
+						? 'border-primary bg-primary text-primary-foreground'
+						: 'border-white bg-black/20 text-transparent'
+				]}
+				aria-hidden="true"
+			>
+				<CheckIcon class="size-4" />
+			</span>
+		</button>
+	{/if}
 </article>

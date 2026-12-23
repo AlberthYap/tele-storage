@@ -22,6 +22,9 @@
 			categoryName={categoryName?.(file.categoryId)}
 			onToggleFavorite={list.toggleFavorite}
 			onResend={list.resend}
+			selecting={list.selecting}
+			selected={list.selected.has(file.id)}
+			onToggleSelect={() => list.toggleSelect(file.id)}
 		/>
 	{/each}
 </div>

@@ -180,6 +180,23 @@ export async function editForumTopic(
   await call("editForumTopic", { chat_id: chatId, message_thread_id: threadId, name });
 }
 
+// Copies up to 100 messages from one chat in a single call (Bot API 7.0+), so a bulk resend costs
+// one request instead of one per file. Ids must be strictly increasing; messages that can't be
+// found or copied are skipped, so the result can be shorter than the input.
+export const COPY_MESSAGES_MAX = 100;
+
+export async function copyMessages(
+  toChatId: number,
+  fromChatId: number,
+  messageIds: number[],
+): Promise<{ message_id: number }[]> {
+  return call("copyMessages", {
+    chat_id: toChatId,
+    from_chat_id: fromChatId,
+    message_ids: messageIds,
+  });
+}
+
 export async function copyMessage(
   toChatId: number,
   fromChatId: number,

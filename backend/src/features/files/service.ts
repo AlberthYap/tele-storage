@@ -4,6 +4,7 @@ import {
   countFiles,
   getFileById,
   getFileByIdForUser,
+  getFilesByIdsForUser,
   getOrInsertTag,
   upsertCategoryForThread,
   getTagsForFile,
@@ -30,7 +31,14 @@ import {
   getCategoryById,
   getCategoriesByThread,
 } from "./queries";
-import { copyMessage, downloadFile, createForumTopic, editForumTopic } from "../../lib/telegram";
+import {
+  COPY_MESSAGES_MAX,
+  copyMessage,
+  copyMessages,
+  downloadFile,
+  createForumTopic,
+  editForumTopic,
+} from "../../lib/telegram";
 import { logger } from "../../lib/logger";
 import type { ServiceResult, FileInfo, FileDetail } from "./types";
 
@@ -191,6 +199,49 @@ export async function resendFile(
       error: { code: "TELEGRAM_ERROR", message: e instanceof Error ? e.message : String(e) },
     };
   }
+}
+
+// Bulk resend: one copyMessages call per storage chat (per 100 files) instead of one call per file,
+// which keeps both Telegram rate limits and the serverless function's run time flat. Files arrive
+// in upload order (storage message id), not selection order.
+export async function resendFiles(
+  ids: string[],
+  toChatId: number,
+): Promise<ServiceResult<{ requested: number; sent: number; notFound: number }>> {
+  const unique = [...new Set(ids)];
+  const rows = await getFilesByIdsForUser(unique, toChatId);
+  const byChat = new Map<number, number[]>();
+  for (const row of rows) {
+    if (!row.storageChatId || !row.storageMessageId) continue;
+    const chat = Number(row.storageChatId);
+    byChat.set(chat, [...(byChat.get(chat) ?? []), row.storageMessageId]);
+  }
+  const located = [...byChat.values()].reduce((n, list) => n + list.length, 0);
+
+  let sent = 0;
+  const errors: string[] = [];
+  for (const [fromChat, messageIds] of byChat) {
+    const sorted = [...new Set(messageIds)].sort((a, b) => a - b);
+    for (let i = 0; i < sorted.length; i += COPY_MESSAGES_MAX) {
+      try {
+        sent += (await copyMessages(toChatId, fromChat, sorted.slice(i, i + COPY_MESSAGES_MAX)))
+          .length;
+      } catch (err) {
+        // A failed chunk is otherwise invisible when another chunk succeeds (the caller only sees
+        // a lower `sent`), so log it for diagnosis.
+        logger.warn({ err, fromChat, count: messageIds.length }, "copyMessages error");
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  if (sent === 0 && errors.length > 0) {
+    return { ok: false, error: { code: "TELEGRAM_ERROR", message: errors[0]! } };
+  }
+  return {
+    ok: true,
+    value: { requested: unique.length, sent, notFound: unique.length - located },
+  };
 }
 
 // ─── Favorite ─────────────────────────────────────────────────────────────────

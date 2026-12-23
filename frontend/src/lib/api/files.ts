@@ -7,6 +7,12 @@ export type SearchParams = {
 	tagIds?: string[];
 	fileType?: string;
 	favorite?: boolean;
+	/** Event date range, YYYY-MM-DD (inclusive). */
+	eventDateFrom?: string;
+	eventDateTo?: string;
+	/** Upload time range as ISO date-times (callers pass local start/end of day). */
+	uploadDateFrom?: string;
+	uploadDateTo?: string;
 	limit?: number;
 	offset?: number;
 };
@@ -21,6 +27,10 @@ export function searchFiles(params: SearchParams): Promise<FilePage> {
 	if (params.tagIds?.length) qs.set('tagIds', params.tagIds.join(','));
 	if (params.fileType) qs.set('fileType', params.fileType);
 	if (params.favorite) qs.set('favorite', 'true');
+	if (params.eventDateFrom) qs.set('eventDateFrom', params.eventDateFrom);
+	if (params.eventDateTo) qs.set('eventDateTo', params.eventDateTo);
+	if (params.uploadDateFrom) qs.set('uploadDateFrom', params.uploadDateFrom);
+	if (params.uploadDateTo) qs.set('uploadDateTo', params.uploadDateTo);
 	qs.set('limit', String(params.limit ?? 20));
 	qs.set('offset', String(params.offset ?? 0));
 	return api.get(`/files?${qs.toString()}`);
@@ -32,6 +42,16 @@ export function getFileDetail(id: string): Promise<FileDetail> {
 
 export function resendFile(id: string): Promise<void> {
 	return api.post(`/files/${id}/resend`);
+}
+
+/** The most files one bulk resend accepts (Telegram's copyMessages limit). */
+export const MAX_BULK_RESEND = 100;
+
+export type BulkResendResult = { requested: number; sent: number; notFound: number };
+
+/** Sends several files to the user's Telegram chat in one request, in upload order. */
+export function resendFiles(ids: string[]): Promise<BulkResendResult> {
+	return api.post('/files/resend', { ids });
 }
 
 export function setFavorite(id: string, isFavorite: boolean): Promise<void> {

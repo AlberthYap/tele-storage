@@ -303,6 +303,14 @@ export async function getFileByIdForUser(id: string, userId: number): Promise<Fi
   return rows[0];
 }
 
+export async function getFilesByIdsForUser(ids: string[], userId: number): Promise<FileRow[]> {
+  if (ids.length === 0) return [];
+  return db
+    .select()
+    .from(files)
+    .where(and(inArray(files.id, ids), eq(files.userId, userId)));
+}
+
 export async function getFileByUniqueId(
   userId: number,
   fileUniqueId: string,

@@ -4,6 +4,7 @@ import {
   listFiles,
   getFileDetail,
   resendFile,
+  resendFiles,
   setFavorite,
   removeFile,
   listCategoriesWithCount,
@@ -133,6 +134,17 @@ export const filesRoute = new Elysia()
       });
     },
     { params: idParams },
+  )
+
+  // Bulk resend (up to 100 files, the copyMessages limit) to the caller's Telegram chat.
+  .post(
+    "/files/resend",
+    async ({ body, userId, set }) => unwrap(await resendFiles(body.ids, userId!), set),
+    {
+      body: t.Object({
+        ids: t.Array(t.String({ format: "uuid" }), { minItems: 1, maxItems: 100 }),
+      }),
+    },
   )
 
   .post(

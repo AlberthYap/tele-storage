@@ -486,6 +486,65 @@ describe("thumbnail without a small size", () => {
   });
 });
 
+describe("bulk resend", () => {
+  const originalFetch = globalThis.fetch;
+  let calls: { method: string; body: Record<string, unknown> }[] = [];
+  let fail = false;
+
+  beforeEach(() => {
+    calls = [];
+    fail = false;
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      const method = String(url).split("/").pop()!;
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      calls.push({ method, body });
+      if (fail) return new Response(JSON.stringify({ ok: false, description: "chat not found" }));
+      const ids = (body.message_ids as number[]) ?? [];
+      return new Response(
+        JSON.stringify({ ok: true, result: ids.map((_, i) => ({ message_id: 1000 + i })) }),
+      );
+    }) as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("one copyMessages call per storage chat, ids ascending, other users' files skipped", async () => {
+    const a = await insertFile(fileArgs({ storageChatId: "-100", storageMessageId: 30 }));
+    const b = await insertFile(fileArgs({ storageChatId: "-100", storageMessageId: 10 }));
+    const c = await insertFile(fileArgs({ storageChatId: "-200", storageMessageId: 5 }));
+    const foreign = await insertFile(fileArgs({ userId: 900000010, storageMessageId: 99 }));
+
+    const res = await authedReq("POST", "/files/resend", accessToken, {
+      ids: [a, b, c, foreign, a, "00000000-0000-4000-8000-000000000000"],
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ requested: 5, sent: 3, notFound: 2 });
+    expect(calls).toHaveLength(2);
+    expect(calls.every((c) => c.method === "copyMessages")).toBe(true);
+    expect(calls.find((c) => c.body.from_chat_id === -100)?.body).toMatchObject({
+      chat_id: TEST_USER,
+      message_ids: [10, 30],
+    });
+    expect(calls.find((c) => c.body.from_chat_id === -200)?.body.message_ids).toEqual([5]);
+    await db.delete(files).where(eq(files.id, foreign!));
+  });
+
+  test("502 when Telegram copies nothing", async () => {
+    const a = await insertFile(fileArgs({ storageMessageId: 7 }));
+    fail = true;
+    const res = await authedReq("POST", "/files/resend", accessToken, { ids: [a] });
+    expect(res.status).toBe(502);
+  });
+
+  test("rejects an empty list and more than 100 ids", async () => {
+    expect((await authedReq("POST", "/files/resend", accessToken, { ids: [] })).status).toBe(422);
+    const many = Array.from({ length: 101 }, () => crypto.randomUUID());
+    expect((await authedReq("POST", "/files/resend", accessToken, { ids: many })).status).toBe(422);
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("duplicate detection is per user", () => {
   const OTHER_USER = 900000010;
   afterEach(async () => {

@@ -7,6 +7,8 @@
 	import FileGridSkeleton from '$lib/components/app/file-grid-skeleton.svelte';
 	import LoadMore from '$lib/components/app/load-more.svelte';
 	import PageHeader from '$lib/components/app/page-header.svelte';
+	import SelectButton from '$lib/components/app/select-button.svelte';
+	import SelectionBar from '$lib/components/app/selection-bar.svelte';
 	import StatusMessage from '$lib/components/app/status-message.svelte';
 	import { getCategories, searchFiles } from '$lib/api/files';
 	import { FileList } from '$lib/file-list.svelte';
@@ -61,7 +63,11 @@
 		<PageHeader
 			title={category?.name ?? 'Kategori'}
 			count={list.loading ? undefined : (list.total ?? undefined)}
-		/>
+		>
+			{#snippet actions()}
+				<SelectButton {list} />
+			{/snippet}
+		</PageHeader>
 
 		<StatusMessage error={list.error} notice={list.notice} />
 
@@ -73,5 +79,7 @@
 			<FileGrid {list} categoryName={() => category?.name} />
 			<LoadMore {list} />
 		{/if}
+
+		<SelectionBar {list} />
 	{/if}
 </div>

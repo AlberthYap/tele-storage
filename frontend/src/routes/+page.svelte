@@ -1,5 +1,7 @@
 <script lang="ts">
 	import SearchIcon from '@lucide/svelte/icons/search';
+	import SlidersIcon from '@lucide/svelte/icons/sliders-horizontal';
+	import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw';
 	import { onMount, onDestroy } from 'svelte';
 	import { page } from '$app/state';
 	import * as Select from '$lib/components/ui/select/index.js';
@@ -7,6 +9,8 @@
 	import FileGridSkeleton from '$lib/components/app/file-grid-skeleton.svelte';
 	import LoadMore from '$lib/components/app/load-more.svelte';
 	import PageHeader from '$lib/components/app/page-header.svelte';
+	import SelectButton from '$lib/components/app/select-button.svelte';
+	import SelectionBar from '$lib/components/app/selection-bar.svelte';
 	import StatusMessage from '$lib/components/app/status-message.svelte';
 	import { searchFiles, getCategories, getTags } from '$lib/api/files';
 	import { FileList } from '$lib/file-list.svelte';
@@ -18,6 +22,16 @@
 	let categoryId = $state<string>('');
 	let tagId = $state<string>('');
 	let quickFilter = $state<'all' | 'favorites'>('all');
+	// Advanced filters (collapsed by default). Dates are YYYY-MM-DD from <input type="date">.
+	let showFilters = $state(false);
+	let fileType = $state('');
+	let eventFrom = $state('');
+	let eventTo = $state('');
+	let uploadFrom = $state('');
+	let uploadTo = $state('');
+	const advancedCount = $derived(
+		[fileType, eventFrom || eventTo, uploadFrom || uploadTo].filter(Boolean).length
+	);
 	let searchInput = $state<HTMLInputElement | null>(null);
 	// In the Favorites view an unfavorited file no longer matches the filter.
 	const list = new FileList({ removeOnUnfavorite: () => quickFilter === 'favorites' });
@@ -26,6 +40,25 @@
 
 	const categoryName = $derived((id: string | null) => categories.find((c) => c.id === id)?.name);
 
+	const dateInput =
+		'h-9 w-full min-w-0 rounded-md border bg-card px-2 text-sm tabular-nums transition-colors duration-150 focus:border-primary focus:ring-2 focus:ring-tonal focus:outline-none';
+
+	const FILE_TYPES = [
+		{ value: '', label: 'Semua tipe' },
+		{ value: 'photo', label: 'Foto' },
+		{ value: 'video', label: 'Video' },
+		{ value: 'document', label: 'Dokumen' },
+		{ value: 'audio', label: 'Audio' }
+	] as const;
+
+	// Upload time is a timestamp: send the user's local day bounds, so "until 23 Dec" includes
+	// files uploaded on the evening of the 23rd (a bare date would mean 00:00 UTC).
+	function localDayBound(date: string, end: boolean): string | undefined {
+		if (!date) return undefined;
+		const [y, m, d] = date.split('-').map(Number);
+		return (end ? new Date(y, m - 1, d, 23, 59, 59, 999) : new Date(y, m - 1, d)).toISOString();
+	}
+
 	// FileList.reset() ignores responses for an older query, so a slow earlier search can't
 	// overwrite the results of a newer one.
 	function load() {
@@ -33,7 +66,12 @@
 			q: q || undefined,
 			categoryId: categoryId || undefined,
 			tagIds: tagId ? [tagId] : undefined,
-			favorite: quickFilter === 'favorites' || undefined
+			favorite: quickFilter === 'favorites' || undefined,
+			fileType: fileType || undefined,
+			eventDateFrom: eventFrom || undefined,
+			eventDateTo: eventTo || undefined,
+			uploadDateFrom: localDayBound(uploadFrom, false),
+			uploadDateTo: localDayBound(uploadTo, true)
 		};
 		return list.reset(
 			(offset, limit) => searchFiles({ ...filter, offset, limit }),
@@ -49,6 +87,15 @@
 	function onFilterChange() {
 		clearTimeout(searchTimer);
 		void load();
+	}
+
+	function resetAdvanced() {
+		fileType = '';
+		eventFrom = '';
+		eventTo = '';
+		uploadFrom = '';
+		uploadTo = '';
+		onFilterChange();
 	}
 
 	function setQuickFilter(next: 'all' | 'favorites') {
@@ -136,6 +183,8 @@
 						{/each}
 					</Select.Content>
 				</Select.Root>
+
+				<SelectButton {list} />
 			{/snippet}
 		</PageHeader>
 
@@ -155,7 +204,108 @@
 					{chip.label}
 				</button>
 			{/each}
+			<button
+				type="button"
+				aria-expanded={showFilters}
+				aria-controls="advanced-filters"
+				onclick={() => (showFilters = !showFilters)}
+				class={[
+					'inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors duration-150',
+					advancedCount > 0
+						? 'bg-tonal text-tonal-foreground'
+						: 'border bg-card text-muted-foreground hover:bg-muted'
+				]}
+			>
+				<SlidersIcon class="size-3.5" aria-hidden="true" />
+				Filter lainnya
+				{#if advancedCount > 0}
+					<span class="font-mono tabular-nums">· {advancedCount}</span>
+				{/if}
+			</button>
 		</div>
+
+		{#if showFilters}
+			<div
+				id="advanced-filters"
+				class="grid animate-in gap-4 rounded-lg border bg-card p-4 fade-in motion-reduce:animate-none sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,2fr)_auto]"
+			>
+				<div class="flex flex-col gap-1.5">
+					<span class="text-xs font-medium text-muted-foreground" id="filter-type-label">
+						Tipe file
+					</span>
+					<Select.Root type="single" bind:value={fileType} onValueChange={onFilterChange}>
+						<Select.Trigger
+							class="h-9 w-full rounded-md bg-card"
+							aria-labelledby="filter-type-label"
+						>
+							{FILE_TYPES.find((t) => t.value === fileType)?.label ?? 'Semua tipe'}
+						</Select.Trigger>
+						<Select.Content>
+							{#each FILE_TYPES as t (t.value)}
+								<Select.Item value={t.value}>{t.label}</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
+				</div>
+
+				{#each [{ label: 'Tanggal kejadian', key: 'event' }, { label: 'Tanggal upload', key: 'upload' }] as const as range (range.key)}
+					<fieldset class="flex min-w-0 flex-col gap-1.5">
+						<legend class="mb-1.5 text-xs font-medium text-muted-foreground">{range.label}</legend>
+						<div class="flex items-center gap-2">
+							{#if range.key === 'event'}
+								<input
+									type="date"
+									bind:value={eventFrom}
+									max={eventTo || undefined}
+									onchange={onFilterChange}
+									aria-label="Tanggal kejadian dari"
+									class={dateInput}
+								/>
+								<span class="text-xs text-muted-foreground">s/d</span>
+								<input
+									type="date"
+									bind:value={eventTo}
+									min={eventFrom || undefined}
+									onchange={onFilterChange}
+									aria-label="Tanggal kejadian sampai"
+									class={dateInput}
+								/>
+							{:else}
+								<input
+									type="date"
+									bind:value={uploadFrom}
+									max={uploadTo || undefined}
+									onchange={onFilterChange}
+									aria-label="Tanggal upload dari"
+									class={dateInput}
+								/>
+								<span class="text-xs text-muted-foreground">s/d</span>
+								<input
+									type="date"
+									bind:value={uploadTo}
+									min={uploadFrom || undefined}
+									onchange={onFilterChange}
+									aria-label="Tanggal upload sampai"
+									class={dateInput}
+								/>
+							{/if}
+						</div>
+					</fieldset>
+				{/each}
+
+				<div class="flex items-end">
+					<button
+						type="button"
+						onclick={resetAdvanced}
+						disabled={advancedCount === 0}
+						class="inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+					>
+						<RotateCcwIcon class="size-4" aria-hidden="true" />
+						Reset
+					</button>
+				</div>
+			</div>
+		{/if}
 	</section>
 
 	<StatusMessage error={list.error} notice={list.notice} />
@@ -167,7 +317,7 @@
 			<p class="py-12 text-center text-sm text-muted-foreground">
 				{quickFilter === 'favorites'
 					? 'Belum ada file favorit yang cocok.'
-					: q || categoryId || tagId
+					: q || categoryId || tagId || advancedCount > 0
 						? 'Tidak ada file yang cocok dengan filter ini.'
 						: 'Belum ada file. Kirim file ke bot Telegram dulu.'}
 			</p>
@@ -178,4 +328,6 @@
 			</div>
 		{/if}
 	</section>
+
+	<SelectionBar {list} />
 </div>

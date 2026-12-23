@@ -5,6 +5,7 @@ import { redis } from "../../lib/redis";
 export type PendingFile = {
   fileId: string;
   fileUniqueId: string;
+  thumbFileId?: string; // photos only: a small size for dashboard previews
   fileName: string;
   fileType: string;
   mimeType: string | null;
@@ -95,36 +96,35 @@ export async function getSession(chatId: number): Promise<UploadSession | undefi
   };
 }
 
+// Writes only the session metadata. The file lists are append-only (RPUSH in addFileToSession /
+// addSkippedFileToSession) because album photos keep arriving in parallel webhooks; rewriting the
+// lists here from a stale in-memory copy would silently drop files appended in the meantime.
 export async function setSession(chatId: number, session: UploadSession): Promise<void> {
-  const { files, skippedFiles, ...base } = session;
+  const { files: _files, skippedFiles: _skipped, ...base } = session;
   const p = redis.pipeline();
   p.set(K.meta(chatId), JSON.stringify(base), "EX", SESSION_TTL);
-  p.del(K.files(chatId));
-  if (files.length > 0) {
-    p.rpush(K.files(chatId), ...files.map((f) => JSON.stringify(f)));
-    p.expire(K.files(chatId), SESSION_TTL);
-  }
-  p.del(K.skipped(chatId));
-  if (skippedFiles.length > 0) {
-    p.rpush(K.skipped(chatId), ...skippedFiles.map((f) => JSON.stringify(f)));
-    p.expire(K.skipped(chatId), SESSION_TTL);
-  }
+  p.expire(K.files(chatId), SESSION_TTL);
+  p.expire(K.skipped(chatId), SESSION_TTL);
   await p.exec();
 }
 
 // Creates session only if meta key does not exist (NX).
-// Returns true if created, false if a session already existed (concurrent creation race).
-// When false, the first file is still appended via RPUSH so it is never lost.
-// Creates session only if meta key does not exist (NX).
 // Returns the session to use for keyboard updates:
 // - the new session if created successfully
 // - the existing session (from Redis) if another invocation won the race, with the file already appended
-export async function initSession(chatId: number, session: UploadSession): Promise<{ created: boolean; session: UploadSession }> {
+export async function initSession(
+  chatId: number,
+  session: UploadSession,
+): Promise<{ created: boolean; session: UploadSession }> {
   const { files, skippedFiles, ...base } = session;
   const created = await redis.set(K.meta(chatId), JSON.stringify(base), "EX", SESSION_TTL, "NX");
   if (files.length > 0) {
-    await redis.rpush(K.files(chatId), ...files.map((f) => JSON.stringify(f)));
-    await redis.expire(K.files(chatId), SESSION_TTL);
+    await redis
+      .multi()
+      .rpush(K.files(chatId), ...files.map((f) => JSON.stringify(f)))
+      .expire(K.files(chatId), SESSION_TTL)
+      .expire(K.meta(chatId), SESSION_TTL)
+      .exec();
   }
   if (!created) {
     // Lost the race — read the actual session so the caller can update the keyboard correctly.
@@ -138,16 +138,26 @@ export async function clearSession(chatId: number): Promise<void> {
   await redis.del(K.meta(chatId), K.files(chatId), K.skipped(chatId));
 }
 
-// RPUSH is atomic — safe under concurrent serverless invocations
+// RPUSH is atomic — safe under concurrent serverless invocations. The meta TTL is refreshed
+// together with the list: setSession no longer rewrites the lists, so a list that outlived its
+// meta would be adopted by the next initSession and leak an expired batch's files into it.
 export async function addFileToSession(chatId: number, file: PendingFile): Promise<number> {
-  const count = await redis.rpush(K.files(chatId), JSON.stringify(file));
-  await redis.expire(K.files(chatId), SESSION_TTL);
-  return count;
+  const res = await redis
+    .multi()
+    .rpush(K.files(chatId), JSON.stringify(file))
+    .expire(K.files(chatId), SESSION_TTL)
+    .expire(K.meta(chatId), SESSION_TTL)
+    .exec();
+  return Number(res?.[0]?.[1] ?? 0);
 }
 
 export async function addSkippedFileToSession(chatId: number, file: PendingFile): Promise<void> {
-  await redis.rpush(K.skipped(chatId), JSON.stringify(file));
-  await redis.expire(K.skipped(chatId), SESSION_TTL);
+  await redis
+    .multi()
+    .rpush(K.skipped(chatId), JSON.stringify(file))
+    .expire(K.skipped(chatId), SESSION_TTL)
+    .expire(K.meta(chatId), SESSION_TTL)
+    .exec();
 }
 
 // ─── Manage session ───────────────────────────────────────────────────────────

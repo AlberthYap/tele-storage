@@ -48,6 +48,8 @@ export const files = pgTable(
     fileSize: bigint("file_size", { mode: "number" }).notNull().default(0),
     fileId: text("file_id").notNull(),
     fileUniqueId: text("file_unique_id").notNull(),
+    // Small preview size (photos only). Null for older rows / non-photos: fall back to fileId.
+    thumbFileId: text("thumb_file_id"),
     storageChatId: text("storage_chat_id"),
     storageMessageId: bigint("storage_message_id", { mode: "number" }),
     originalChatId: text("original_chat_id"),
@@ -62,7 +64,8 @@ export const files = pgTable(
   (t) => [
     index("files_user_id_idx").on(t.userId),
     index("files_category_id_idx").on(t.categoryId),
-    uniqueIndex("files_file_unique_id_uidx").on(t.fileUniqueId),
+    // Per-user: two chats storing the same Telegram file must not block (or detect) each other.
+    uniqueIndex("files_user_file_unique_id_uidx").on(t.userId, t.fileUniqueId),
   ],
 );
 

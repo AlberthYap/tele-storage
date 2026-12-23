@@ -1,7 +1,32 @@
 import { Elysia, t } from "elysia";
-import { hasSeenUpdate, markUpdateSeen } from "./queries";
+import { claimUpdate } from "./queries";
 import { handleFile, handleCallbackQuery, handleText, isAuthorized } from "./service";
 import { logger } from "../../lib/logger";
+
+// Only the fields this webhook reads. The body stays unvalidated at runtime (Telegram adds fields
+// freely), but typing it stops `undefined` chat ids etc. from silently flowing through as `any`.
+type TgChat = { id: number; type?: string };
+type TgMessage = Record<string, unknown> & {
+  message_id: number;
+  message_thread_id?: number;
+  chat: TgChat;
+  from?: { id: number };
+  text?: string;
+  document?: unknown;
+  photo?: unknown;
+  video?: unknown;
+  audio?: unknown;
+};
+type TgUpdate = {
+  update_id?: number;
+  message?: TgMessage;
+  callback_query?: {
+    id: string;
+    data?: string;
+    from?: { id: number };
+    message?: { message_id: number; message_thread_id?: number; chat: TgChat };
+  };
+};
 
 export const botWebhook = new Elysia().post(
   "/bot/webhook",
@@ -12,34 +37,40 @@ export const botWebhook = new Elysia().post(
       return { ok: false };
     }
 
-    const update = body;
+    const update = body as TgUpdate;
 
     try {
       // idempotency guard: skip already-processed updates
-      const updateId: number | undefined = update.update_id;
+      const updateId = update.update_id;
       if (typeof updateId === "number") {
-        if (await hasSeenUpdate(updateId)) return { ok: true };
-        await markUpdateSeen(updateId);
+        if (!(await claimUpdate(updateId))) return { ok: true };
       }
 
       // inline keyboard callback
       if (update.callback_query) {
         const cb = update.callback_query;
-        const chatId: number = cb.message?.chat?.id;
-        const userId: number = cb.from?.id ?? chatId;
-        if (!isAuthorized(chatId)) return { ok: true };
-        const cbThreadId: number | null = cb.message?.message_thread_id ?? null;
-        await handleCallbackQuery(chatId, userId, cb.data ?? "", cb.message?.message_id ?? 0, cbThreadId, cb.id);
+        const chatId = cb.message?.chat.id;
+        if (chatId === undefined || !isAuthorized(chatId)) return { ok: true };
+        const userId = cb.from?.id ?? chatId;
+        const cbThreadId = cb.message?.message_thread_id ?? null;
+        await handleCallbackQuery(
+          chatId,
+          userId,
+          cb.data ?? "",
+          cb.message?.message_id ?? 0,
+          cbThreadId,
+          cb.id,
+        );
         return { ok: true };
       }
 
       const msg = update.message;
       if (!msg) return { ok: true };
 
-      const chatId: number = msg.chat?.id;
+      const chatId = msg.chat.id;
       if (!isAuthorized(chatId)) return { ok: true };
 
-      const userId: number = msg.from?.id ?? chatId;
+      const userId = msg.from?.id ?? chatId;
       const isGroup = msg.chat?.type === "group" || msg.chat?.type === "supergroup";
 
       if (msg.document || msg.photo || msg.video || msg.audio) {
@@ -48,7 +79,7 @@ export const botWebhook = new Elysia().post(
       }
 
       if (msg.text) {
-        const threadId: number | null = msg.message_thread_id ?? null;
+        const threadId = msg.message_thread_id ?? null;
         await handleText(chatId, userId, msg.text, threadId);
         return { ok: true };
       }

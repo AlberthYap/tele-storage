@@ -9,7 +9,8 @@ export type TagRow = typeof tags.$inferSelect;
 // ─── Categories ───────────────────────────────────────────────────────────────
 
 export async function getCategoriesByUser(userId: number): Promise<CategoryRow[]> {
-  return db.select().from(categories).where(eq(categories.userId, userId));
+  // Stable order: the bot pages through this list, so it must not shuffle between renders.
+  return db.select().from(categories).where(eq(categories.userId, userId)).orderBy(categories.name);
 }
 
 export async function insertCategory(
@@ -28,6 +29,21 @@ export async function insertCategory(
   return rows[0]!.id;
 }
 
+// Insert-or-adopt on the (user_id, name) unique index: concurrent webhooks for the same topic
+// (e.g. an album) all resolve to one row instead of all-but-one throwing a unique violation.
+export async function upsertCategoryForThread(
+  userId: number,
+  name: string,
+  threadId: number,
+): Promise<{ id: string; name: string }> {
+  const rows = await db
+    .insert(categories)
+    .values({ userId, name, threadId })
+    .onConflictDoUpdate({ target: [categories.userId, categories.name], set: { threadId } })
+    .returning({ id: categories.id, name: categories.name });
+  return rows[0]!;
+}
+
 export async function getCategoryByThreadId(
   userId: number,
   threadId: number,
@@ -41,6 +57,17 @@ export async function getCategoryByThreadId(
 
 export async function getCategoryById(id: string): Promise<CategoryRow | undefined> {
   const rows = await db.select().from(categories).where(eq(categories.id, id));
+  return rows[0];
+}
+
+export async function getCategoryByIdForUser(
+  id: string,
+  userId: number,
+): Promise<CategoryRow | undefined> {
+  const rows = await db
+    .select()
+    .from(categories)
+    .where(and(eq(categories.id, id), eq(categories.userId, userId)));
   return rows[0];
 }
 
@@ -67,12 +94,28 @@ export async function deleteCategory(id: string): Promise<void> {
 // ─── Tags ─────────────────────────────────────────────────────────────────────
 
 export async function getTagsByUser(userId: number): Promise<TagRow[]> {
-  return db.select().from(tags).where(eq(tags.userId, userId));
+  return db.select().from(tags).where(eq(tags.userId, userId)).orderBy(tags.name);
 }
 
 export async function insertTag(userId: number, name: string): Promise<string> {
   const rows = await db.insert(tags).values({ userId, name }).returning({ id: tags.id });
   return rows[0]!.id;
+}
+
+// Insert-if-missing, then read: safe when concurrent uploads introduce the same tag.
+export async function getOrInsertTag(
+  userId: number,
+  name: string,
+): Promise<{ id: string; name: string }> {
+  await db
+    .insert(tags)
+    .values({ userId, name })
+    .onConflictDoNothing({ target: [tags.userId, tags.name] });
+  const rows = await db
+    .select({ id: tags.id, name: tags.name })
+    .from(tags)
+    .where(and(eq(tags.userId, userId), eq(tags.name, name)));
+  return rows[0]!;
 }
 
 export async function getTagById(id: string): Promise<TagRow | undefined> {
@@ -89,7 +132,10 @@ export async function getTagByName(userId: number, name: string): Promise<TagRow
 }
 
 export async function getTagByIdForUser(id: string, userId: number): Promise<TagRow | undefined> {
-  const rows = await db.select().from(tags).where(and(eq(tags.id, id), eq(tags.userId, userId)));
+  const rows = await db
+    .select()
+    .from(tags)
+    .where(and(eq(tags.id, id), eq(tags.userId, userId)));
   return rows[0];
 }
 
@@ -119,6 +165,7 @@ export async function insertFile(args: {
   fileSize: number;
   fileId: string;
   fileUniqueId: string;
+  thumbFileId?: string | null;
   storageChatId: string;
   storageMessageId: number;
   originalChatId: string;
@@ -130,14 +177,29 @@ export async function insertFile(args: {
   const rows = await db
     .insert(files)
     .values(args)
-    .onConflictDoNothing({ target: files.fileUniqueId })
+    .onConflictDoNothing({ target: [files.userId, files.fileUniqueId] })
     .returning({ id: files.id });
   return rows[0]?.id ?? null; // null means file already exists (ON CONFLICT DO NOTHING)
 }
 
-export async function attachTags(fileId: string, tagIds: string[]): Promise<void> {
-  if (tagIds.length === 0) return;
-  await db.insert(fileTags).values(tagIds.map((tagId) => ({ fileId, tagId })));
+// File row + tag links in one transaction, so a failing tag insert can't leave a tagless file
+// behind that later retries would skip as a "duplicate".
+export async function insertFileWithTags(
+  args: Parameters<typeof insertFile>[0],
+  tagIds: string[],
+): Promise<string | null> {
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .insert(files)
+      .values(args)
+      .onConflictDoNothing({ target: [files.userId, files.fileUniqueId] })
+      .returning({ id: files.id });
+    const id = rows[0]?.id ?? null;
+    if (id && tagIds.length > 0) {
+      await tx.insert(fileTags).values(tagIds.map((tagId) => ({ fileId: id, tagId })));
+    }
+    return id;
+  });
 }
 
 export async function searchFiles(args: {
@@ -163,16 +225,15 @@ export async function searchFiles(args: {
   if (args.uploadDateTo) conditions.push(lte(files.createdAt, new Date(args.uploadDateTo)));
 
   if (args.q && args.q.trim()) {
+    // Postgres' parser reads "laporan_final.pdf" as one "host" token, so "laporan" would never
+    // match. Split on _ . - in the document, and (only between word characters, so websearch's
+    // "-exclude" syntax still works) in the query too.
+    const q = args.q.trim().replace(/(?<=\w)[._-]+(?=\w)/g, " ");
     conditions.push(
-      sql`to_tsvector('simple', ${files.fileName} || ' ' || coalesce(${files.caption}, ''))
-          @@ websearch_to_tsquery('simple', ${args.q.trim()})`,
+      sql`to_tsvector('simple', regexp_replace(${files.fileName} || ' ' || coalesce(${files.caption}, ''), '[._-]+', ' ', 'g'))
+          @@ websearch_to_tsquery('simple', ${q})`,
     );
   }
-
-  let query = db
-    .select()
-    .from(files)
-    .where(and(...conditions));
 
   if (args.tagIds && args.tagIds.length > 0) {
     // only return files that have ALL requested tags (not just any)
@@ -184,13 +245,15 @@ export async function searchFiles(args: {
       .having(sql`count(distinct ${fileTags.tagId}) = ${args.tagIds.length}`);
 
     conditions.push(inArray(files.id, fileIdsWithTags));
-    query = db
-      .select()
-      .from(files)
-      .where(and(...conditions));
   }
 
-  return query.orderBy(desc(files.createdAt)).limit(args.limit).offset(args.offset);
+  return db
+    .select()
+    .from(files)
+    .where(and(...conditions))
+    .orderBy(desc(files.createdAt))
+    .limit(args.limit)
+    .offset(args.offset);
 }
 
 export async function getFileById(id: string): Promise<FileRow | undefined> {
@@ -198,8 +261,22 @@ export async function getFileById(id: string): Promise<FileRow | undefined> {
   return rows[0];
 }
 
-export async function getFileByUniqueId(fileUniqueId: string): Promise<FileRow | undefined> {
-  const rows = await db.select().from(files).where(eq(files.fileUniqueId, fileUniqueId));
+export async function getFileByIdForUser(id: string, userId: number): Promise<FileRow | undefined> {
+  const rows = await db
+    .select()
+    .from(files)
+    .where(and(eq(files.id, id), eq(files.userId, userId)));
+  return rows[0];
+}
+
+export async function getFileByUniqueId(
+  userId: number,
+  fileUniqueId: string,
+): Promise<FileRow | undefined> {
+  const rows = await db
+    .select()
+    .from(files)
+    .where(and(eq(files.userId, userId), eq(files.fileUniqueId, fileUniqueId)));
   return rows[0];
 }
 
@@ -209,21 +286,6 @@ export async function getTagsForFile(fileId: string): Promise<TagRow[]> {
     .from(fileTags)
     .innerJoin(tags, eq(fileTags.tagId, tags.id))
     .where(eq(fileTags.fileId, fileId));
-}
-
-export async function updateFileStorageRef(
-  id: string,
-  storageChatId: string,
-  storageMessageId: number,
-): Promise<void> {
-  await db
-    .update(files)
-    .set({
-      storageChatId,
-      storageMessageId,
-      updatedAt: new Date(),
-    })
-    .where(eq(files.id, id));
 }
 
 export async function toggleFavorite(id: string, isFavorite: boolean): Promise<void> {
@@ -236,8 +298,11 @@ export async function toggleFavorite(id: string, isFavorite: boolean): Promise<v
     .where(eq(files.id, id));
 }
 
-export async function deleteFile(id: string): Promise<number> {
-  const rows = await db.delete(files).where(eq(files.id, id)).returning({ id: files.id });
+export async function deleteFile(id: string, userId: number): Promise<number> {
+  const rows = await db
+    .delete(files)
+    .where(and(eq(files.id, id), eq(files.userId, userId)))
+    .returning({ id: files.id });
   return rows.length;
 }
 
@@ -250,12 +315,18 @@ export async function getRecentFiles(userId: number, limit = 20): Promise<FileRo
     .limit(limit);
 }
 
-export async function getFavoriteFiles(userId: number): Promise<FileRow[]> {
+export async function getFavoriteFiles(
+  userId: number,
+  limit: number,
+  offset: number,
+): Promise<FileRow[]> {
   return db
     .select()
     .from(files)
     .where(and(eq(files.userId, userId), eq(files.isFavorite, true)))
-    .orderBy(desc(files.createdAt));
+    .orderBy(desc(files.createdAt))
+    .limit(limit)
+    .offset(offset);
 }
 
 export async function getCategoryWithCount(

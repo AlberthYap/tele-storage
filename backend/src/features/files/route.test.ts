@@ -126,7 +126,9 @@ describe("stats HTTP route", () => {
 
 describe("CORS", () => {
   test("allows the configured origin and rejects others on preflight", async () => {
-    const allowedOrigin = (process.env.CORS_ORIGIN ?? "http://localhost:5173").split(",")[0]!.trim();
+    const allowedOrigin = (process.env.CORS_ORIGIN ?? "http://localhost:5173")
+      .split(",")[0]!
+      .trim();
 
     const allowed = await app.handle(
       new Request("http://localhost/stats", {
@@ -143,5 +145,187 @@ describe("CORS", () => {
       }),
     );
     expect(disallowed.headers.get("access-control-allow-origin")).toBeNull();
+  });
+});
+
+describe("ownership — another user's ids must be invisible", () => {
+  const OTHER_USER = 900000006;
+
+  afterEach(async () => {
+    await db.delete(files).where(eq(files.userId, OTHER_USER));
+    await db.delete(categories).where(eq(categories.userId, OTHER_USER));
+  });
+
+  test("file and category endpoints 404 for rows owned by someone else, and leave them intact", async () => {
+    const [cat] = await db
+      .insert(categories)
+      .values({ userId: OTHER_USER, name: "Other User Cat" })
+      .returning({ id: categories.id });
+    const fileId = await insertFile({
+      userId: OTHER_USER,
+      fileName: "secret.pdf",
+      fileType: "photo",
+      mimeType: "image/jpeg",
+      fileSize: 1,
+      fileId: "other-fid",
+      fileUniqueId: `other-fuid-${Date.now()}`,
+      storageChatId: "-100",
+      storageMessageId: 1,
+      originalChatId: String(OTHER_USER),
+      originalMessageId: 1,
+      categoryId: cat!.id,
+      caption: null,
+      eventDate: null,
+    });
+
+    const attempts = [
+      authedReq("GET", `/files/${fileId}`, accessToken),
+      authedReq("GET", `/files/${fileId}/thumbnail`, accessToken),
+      authedReq("POST", `/files/${fileId}/resend`, accessToken),
+      authedReq("PATCH", `/files/${fileId}/favorite`, accessToken, { isFavorite: true }),
+      authedReq("DELETE", `/files/${fileId}`, accessToken),
+      authedReq("PATCH", `/categories/${cat!.id}`, accessToken, { name: "Hijacked" }),
+      authedReq("DELETE", `/categories/${cat!.id}`, accessToken),
+    ];
+    for (const res of await Promise.all(attempts)) expect(res.status).toBe(404);
+
+    const [fileRow] = await db.select().from(files).where(eq(files.id, fileId!));
+    expect(fileRow?.isFavorite).toBe(false);
+    const [catRow] = await db.select().from(categories).where(eq(categories.id, cat!.id));
+    expect(catRow?.name).toBe("Other User Cat");
+  });
+});
+
+describe("input validation — bad input is a 4xx, never a 500", () => {
+  test.each([
+    ["GET", "/files/not-a-uuid"],
+    ["DELETE", "/categories/123"],
+    ["GET", "/files?limit=abc"],
+    ["GET", "/files?limit=1000"],
+    ["GET", "/files?offset=-1"],
+    ["GET", "/files?uploadDateFrom=foo"],
+    ["GET", "/files?categoryId=nope"],
+    ["GET", "/files?tagIds=a,b"],
+  ])("%s %s", async (method, path) => {
+    const res = await authedReq(method, path, accessToken);
+    expect(res.status).toBe(422);
+  });
+
+  test("blank category name is rejected", async () => {
+    const res = await authedReq("POST", "/categories", accessToken, { name: "   " });
+    expect(res.status).toBe(422);
+  });
+
+  test("valid date and paging params still work", async () => {
+    const res = await authedReq(
+      "GET",
+      "/files?limit=5&offset=0&uploadDateFrom=2026-01-01",
+      accessToken,
+    );
+    expect(res.status).toBe(200);
+  });
+});
+
+function fileArgs(overrides: Partial<Parameters<typeof insertFile>[0]> = {}) {
+  return {
+    userId: TEST_USER,
+    fileName: "f.jpg",
+    fileType: "photo",
+    mimeType: "image/jpeg",
+    fileSize: 1,
+    fileId: "full-size-fid",
+    fileUniqueId: `fuid-${Date.now()}-${Math.random()}`,
+    storageChatId: "-100",
+    storageMessageId: 1,
+    originalChatId: String(TEST_USER),
+    originalMessageId: 1,
+    categoryId: null as unknown as string,
+    caption: null,
+    eventDate: null,
+    ...overrides,
+  };
+}
+
+describe("favorites pagination", () => {
+  test("GET /files/favorites honours limit/offset", async () => {
+    for (let i = 0; i < 3; i++) {
+      const id = await insertFile(fileArgs({ fileName: `fav-${i}.jpg` }));
+      await db.update(files).set({ isFavorite: true }).where(eq(files.id, id!));
+    }
+    const page1 = (await (
+      await authedReq("GET", "/files/favorites?limit=2", accessToken)
+    ).json()) as {
+      items: unknown[];
+    };
+    const page2 = (await (
+      await authedReq("GET", "/files/favorites?limit=2&offset=2", accessToken)
+    ).json()) as { items: unknown[] };
+    expect(page1.items).toHaveLength(2);
+    expect(page2.items).toHaveLength(1);
+  });
+});
+
+describe("thumbnail", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("serves the small preview size, not the full-resolution photo", async () => {
+    const id = await insertFile(fileArgs({ thumbFileId: "small-fid" }));
+    const requested: string[] = [];
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      if (String(url).includes("/getFile")) {
+        requested.push(JSON.parse(String(init?.body)).file_id);
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/x.jpg" } }));
+      }
+      return new Response("img", { headers: { "content-type": "image/jpeg" } });
+    }) as unknown as typeof fetch;
+
+    const res = await authedReq("GET", `/files/${id}/thumbnail`, accessToken);
+    expect(res.status).toBe(200);
+    expect(requested).toEqual(["small-fid"]);
+  });
+});
+
+describe("duplicate detection is per user", () => {
+  const OTHER_USER = 900000010;
+  afterEach(async () => {
+    await db.delete(files).where(eq(files.userId, OTHER_USER));
+  });
+
+  test("the same Telegram file can be stored by two users, but only once per user", async () => {
+    const fileUniqueId = `shared-${Date.now()}`;
+    expect(await insertFile(fileArgs({ fileUniqueId }))).not.toBeNull();
+    expect(await insertFile(fileArgs({ fileUniqueId, userId: OTHER_USER }))).not.toBeNull();
+    expect(await insertFile(fileArgs({ fileUniqueId }))).toBeNull();
+  });
+});
+
+describe("search", () => {
+  test.each([
+    ["laporan", "laporan_final.pdf"],
+    ["final", "laporan_final.pdf"],
+    ["pdf", "laporan_final.pdf"],
+    ["laporan_final", "laporan_final.pdf"],
+    ["rapat", "rapat-q4.mp4"],
+  ])("q=%s finds %s", async (q, expected) => {
+    await insertFile(fileArgs({ fileName: "laporan_final.pdf", fileType: "document" }));
+    await insertFile(fileArgs({ fileName: "rapat-q4.mp4", fileType: "video" }));
+    const res = await authedReq("GET", `/files?q=${encodeURIComponent(q)}`, accessToken);
+    const body = (await res.json()) as { items: { fileName: string }[] };
+    expect(body.items.map((i) => i.fileName)).toEqual([expected]);
+  });
+
+  test("websearch exclusion still works", async () => {
+    await insertFile(fileArgs({ fileName: "laporan_final.pdf", fileType: "document" }));
+    await insertFile(fileArgs({ fileName: "laporan_draft.pdf", fileType: "document" }));
+    const res = await authedReq(
+      "GET",
+      `/files?q=${encodeURIComponent("laporan -draft")}`,
+      accessToken,
+    );
+    const body = (await res.json()) as { items: { fileName: string }[] };
+    expect(body.items.map((i) => i.fileName)).toEqual(["laporan_final.pdf"]);
   });
 });

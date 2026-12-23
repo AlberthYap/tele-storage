@@ -9,18 +9,29 @@
 	import AppSidebar from '$lib/components/app/app-sidebar.svelte';
 	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
 	import { Separator } from '$lib/components/ui/separator/index.js';
-	import { auth } from '$lib/api/auth.svelte';
+	import { auth, AUTH_STORAGE_KEYS } from '$lib/api/auth.svelte';
 
 	let { children }: LayoutProps = $props();
 
 	let ready = $state(false);
 
-	onMount(() => {
+	onMount(async () => {
 		auth.hydrate();
+		// Wait for the redirect so protected pages never mount (and fire 401 requests) when logged out.
 		if (!auth.isAuthenticated && page.url.pathname !== '/login') {
-			void goto(resolve('/login'));
+			await goto(resolve('/login'));
 		}
 		ready = true;
+	});
+
+	// Keep tabs in sync: a login, token rotation or logout in another tab updates this one too
+	// (a logout there makes isAuthenticated false here, and the effect below redirects).
+	onMount(() => {
+		const onStorage = (e: StorageEvent) => {
+			if (e.key === null || AUTH_STORAGE_KEYS.includes(e.key)) auth.hydrate();
+		};
+		window.addEventListener('storage', onStorage);
+		return () => window.removeEventListener('storage', onStorage);
 	});
 
 	const isLoginPage = $derived(page.url.pathname === '/login');
@@ -47,7 +58,7 @@
 		<Sidebar.Inset>
 			<header class="flex h-14 shrink-0 items-center gap-2 border-b px-4">
 				<Sidebar.Trigger class="-ml-1" />
-				<Separator orientation="vertical" class="mr-2 h-4" />
+				<Separator orientation="vertical" class="mr-2 h-4 data-vertical:self-center" />
 			</header>
 			<div class="flex flex-1 flex-col gap-4 p-4 md:p-6">
 				{@render children()}

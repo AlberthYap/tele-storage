@@ -96,4 +96,28 @@ describe("auth/session login attempt rate limit", () => {
     expect(results.slice(0, 10).every(Boolean)).toBe(true);
     expect(results.slice(10).every((ok) => !ok)).toBe(true);
   });
+
+  test("one client hitting the limit does not lock out a different client", async () => {
+    await cleanupTestKeys();
+    for (let i = 0; i < 12; i++) await registerLoginAttempt("203.0.113.1");
+    expect(await registerLoginAttempt("203.0.113.1")).toBe(false);
+    expect(await registerLoginAttempt("198.51.100.7")).toBe(true);
+  });
+});
+
+describe("auth/session single-use under concurrency", () => {
+  test("a login code raced by parallel requests is redeemed exactly once", async () => {
+    const result = await createLoginCode(TEST_USER);
+    const code = (result as { code: string }).code;
+    const outcomes = await Promise.all(Array.from({ length: 10 }, () => consumeLoginCode(code)));
+    expect(outcomes.filter((u) => u === TEST_USER)).toHaveLength(1);
+  });
+
+  test("a refresh jti raced by parallel requests is consumed exactly once", async () => {
+    await trackRefreshJti("test-jti-race", TEST_USER);
+    const outcomes = await Promise.all(
+      Array.from({ length: 10 }, () => consumeRefreshJti("test-jti-race")),
+    );
+    expect(outcomes.filter((u) => u === TEST_USER)).toHaveLength(1);
+  });
 });

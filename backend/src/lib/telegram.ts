@@ -96,6 +96,23 @@ export async function editMessageText(
   }
 }
 
+// Swaps only the inline keyboard (e.g. paging through a long list) and keeps the message text.
+export async function editMessageReplyMarkup(
+  chatId: number,
+  messageId: number,
+  replyMarkup: unknown,
+): Promise<void> {
+  try {
+    await call("editMessageReplyMarkup", {
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: replyMarkup,
+    });
+  } catch {
+    // message may have been deleted or the keyboard is unchanged — safe to ignore
+  }
+}
+
 export async function createForumTopic(
   chatId: number,
   name: string,

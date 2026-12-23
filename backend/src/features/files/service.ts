@@ -1,8 +1,10 @@
 import {
-  insertFile,
-  attachTags,
+  insertFileWithTags,
   searchFiles,
   getFileById,
+  getFileByIdForUser,
+  getOrInsertTag,
+  upsertCategoryForThread,
   getTagsForFile,
   getCategoriesByUser,
   getTagsByUser,
@@ -12,12 +14,10 @@ import {
   deleteCategory,
   renameTag,
   deleteTag,
-  updateFileStorageRef,
   toggleFavorite,
   deleteFile,
-  getCategoryById,
+  getCategoryByIdForUser,
   getCategoryByThreadId,
-  getTagByName,
   getTagByIdForUser,
   countFilesByCategory,
   getRecentFiles,
@@ -29,6 +29,16 @@ import {
 import { copyMessage, downloadFile } from "../../lib/telegram";
 import type { ServiceResult, FileInfo, FileDetail } from "./types";
 
+const PG_UNIQUE_VIOLATION = "23505";
+const PG_FOREIGN_KEY_VIOLATION = "23503";
+
+// Drizzle wraps driver errors; the Postgres SQLSTATE lives on the error or its `cause`.
+function pgErrorCode(err: unknown): string | undefined {
+  const e = err as { code?: unknown; cause?: { code?: unknown } } | null;
+  const code = e?.code ?? e?.cause?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
 // ─── Upload ───────────────────────────────────────────────────────────────────
 
 export async function ingestFile(args: {
@@ -39,6 +49,7 @@ export async function ingestFile(args: {
   fileSize: number;
   fileId: string;
   fileUniqueId: string;
+  thumbFileId?: string | null;
   storageChatId: string;
   storageMessageId: number;
   originalChatId: string;
@@ -49,10 +60,8 @@ export async function ingestFile(args: {
   eventDate: string | null;
 }): Promise<string | null> {
   const { tagIds, ...fileArgs } = args;
-  const id = await insertFile(fileArgs);
-  if (id) await attachTags(id, tagIds);
 
-  return id; // null = duplicate; file was already ingested
+  return insertFileWithTags(fileArgs, tagIds); // null = duplicate; file was already ingested
 }
 
 // ─── Search ───────────────────────────────────────────────────────────────────
@@ -81,8 +90,12 @@ export async function listRecent(userId: number, limit = 20): Promise<{ items: F
   return { items: rows.map(toFileInfo) };
 }
 
-export async function listFavorites(userId: number): Promise<{ items: FileInfo[] }> {
-  const rows = await getFavoriteFiles(userId);
+export async function listFavorites(
+  userId: number,
+  limit = 20,
+  offset = 0,
+): Promise<{ items: FileInfo[] }> {
+  const rows = await getFavoriteFiles(userId, limit, offset);
 
   return { items: rows.map(toFileInfo) };
 }
@@ -91,8 +104,11 @@ export async function getStatistics(userId: number) {
   return getStats(userId);
 }
 
-export async function getFileDetail(id: string): Promise<ServiceResult<FileDetail>> {
-  const row = await getFileById(id);
+export async function getFileDetail(
+  id: string,
+  userId: number,
+): Promise<ServiceResult<FileDetail>> {
+  const row = await getFileByIdForUser(id, userId);
   if (!row) {
     return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
   }
@@ -108,13 +124,15 @@ export async function getFileDetail(id: string): Promise<ServiceResult<FileDetai
 // `fileId`, while video/audio/document `fileId`s point at non-image binaries.
 export async function getThumbnail(
   id: string,
+  userId: number,
 ): Promise<ServiceResult<{ body: ReadableStream<Uint8Array>; contentType: string }>> {
-  const row = await getFileById(id);
+  const row = await getFileByIdForUser(id, userId);
   if (!row || row.fileType !== "photo") {
     return { ok: false, error: { code: "NOT_FOUND", message: "thumbnail tidak tersedia" } };
   }
   try {
-    const res = await downloadFile(row.fileId);
+    // Prefer the small preview size; full-resolution photos are only a fallback for older rows.
+    const res = await downloadFile(row.thumbFileId ?? row.fileId);
     if (!res.body) {
       return { ok: false, error: { code: "TELEGRAM_ERROR", message: "file kosong" } };
     }
@@ -125,7 +143,10 @@ export async function getThumbnail(
   } catch (err) {
     return {
       ok: false,
-      error: { code: "TELEGRAM_ERROR", message: err instanceof Error ? err.message : "gagal mengambil file" },
+      error: {
+        code: "TELEGRAM_ERROR",
+        message: err instanceof Error ? err.message : "gagal mengambil file",
+      },
     };
   }
 }
@@ -136,7 +157,8 @@ export async function resendFile(
   id: string,
   toChatId: number,
 ): Promise<ServiceResult<{ messageId: number }>> {
-  const row = await getFileById(id);
+  // The API user id doubles as their Telegram chat id, so ownership == destination.
+  const row = await getFileByIdForUser(id, toChatId);
   if (!row) {
     return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
   }
@@ -152,14 +174,21 @@ export async function resendFile(
       value: { messageId: sent.message_id },
     };
   } catch (e) {
-    return { ok: false, error: { code: "TELEGRAM_ERROR", message: e instanceof Error ? e.message : String(e) } };
+    return {
+      ok: false,
+      error: { code: "TELEGRAM_ERROR", message: e instanceof Error ? e.message : String(e) },
+    };
   }
 }
 
 // ─── Favorite ─────────────────────────────────────────────────────────────────
 
-export async function setFavorite(id: string, isFavorite: boolean): Promise<ServiceResult<true>> {
-  const row = await getFileById(id);
+export async function setFavorite(
+  id: string,
+  userId: number,
+  isFavorite: boolean,
+): Promise<ServiceResult<true>> {
+  const row = await getFileByIdForUser(id, userId);
   if (!row) {
     return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
   }
@@ -173,8 +202,8 @@ export async function setFavorite(id: string, isFavorite: boolean): Promise<Serv
 
 // ─── Delete ───────────────────────────────────────────────────────────────────
 
-export async function removeFile(id: string): Promise<ServiceResult<true>> {
-  const count = await deleteFile(id);
+export async function removeFile(id: string, userId: number): Promise<ServiceResult<true>> {
+  const count = await deleteFile(id, userId);
   if (count === 0) {
     return { ok: false, error: { code: "NOT_FOUND", message: "file tidak ditemukan" } };
   }
@@ -203,7 +232,8 @@ export async function createCategory(
       ok: true,
       value: { id },
     };
-  } catch {
+  } catch (err) {
+    if (pgErrorCode(err) !== PG_UNIQUE_VIOLATION) throw err;
     return { ok: false, error: { code: "CONFLICT", message: "kategori sudah ada" } };
   }
 }
@@ -213,19 +243,7 @@ export async function getOrCreateTagByName(
   name: string,
 ): Promise<{ id: string; name: string }> {
   const slug = name.toLowerCase().replace(/\s+/g, "-");
-  const existing = await getTagByName(userId, slug);
-  if (existing) {
-    return {
-      id: existing.id,
-      name: existing.name,
-    };
-  }
-  const id = await insertTag(userId, slug);
-
-  return {
-    id,
-    name: slug,
-  };
+  return getOrInsertTag(userId, slug);
 }
 
 export async function getOrCreateCategoryByThread(
@@ -240,16 +258,15 @@ export async function getOrCreateCategoryByThread(
       name: existing.name,
     };
   }
-  const id = await insertCategory(userId, topicName, threadId);
-
-  return {
-    id,
-    name: topicName,
-  };
+  return upsertCategoryForThread(userId, topicName, threadId);
 }
 
-export async function updateCategory(id: string, name: string): Promise<ServiceResult<true>> {
-  const row = await getCategoryById(id);
+export async function updateCategory(
+  id: string,
+  userId: number,
+  name: string,
+): Promise<ServiceResult<true>> {
+  const row = await getCategoryByIdForUser(id, userId);
   if (!row) {
     return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
   }
@@ -260,13 +277,14 @@ export async function updateCategory(id: string, name: string): Promise<ServiceR
       ok: true,
       value: true,
     };
-  } catch {
+  } catch (err) {
+    if (pgErrorCode(err) !== PG_UNIQUE_VIOLATION) throw err;
     return { ok: false, error: { code: "CONFLICT", message: "nama kategori sudah dipakai" } };
   }
 }
 
-export async function removeCategory(id: string): Promise<ServiceResult<true>> {
-  const row = await getCategoryById(id);
+export async function removeCategory(id: string, userId: number): Promise<ServiceResult<true>> {
+  const row = await getCategoryByIdForUser(id, userId);
   if (!row) {
     return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
   }
@@ -277,7 +295,13 @@ export async function removeCategory(id: string): Promise<ServiceResult<true>> {
       error: { code: "CONFLICT", message: `kategori masih dipakai oleh ${fileCount} file` },
     };
   }
-  await deleteCategory(id);
+  try {
+    await deleteCategory(id);
+  } catch (err) {
+    // A file saved between the count above and this delete trips the FK constraint.
+    if (pgErrorCode(err) !== PG_FOREIGN_KEY_VIOLATION) throw err;
+    return { ok: false, error: { code: "CONFLICT", message: "kategori masih dipakai oleh file" } };
+  }
 
   return {
     ok: true,
@@ -306,7 +330,8 @@ export async function createTag(
       ok: true,
       value: { id },
     };
-  } catch {
+  } catch (err) {
+    if (pgErrorCode(err) !== PG_UNIQUE_VIOLATION) throw err;
     return { ok: false, error: { code: "CONFLICT", message: "tag sudah ada" } };
   }
 }
@@ -331,7 +356,8 @@ export async function updateTag(
       ok: true,
       value: true,
     };
-  } catch {
+  } catch (err) {
+    if (pgErrorCode(err) !== PG_UNIQUE_VIOLATION) throw err;
     return { ok: false, error: { code: "CONFLICT", message: "nama tag sudah dipakai" } };
   }
 }
@@ -367,5 +393,3 @@ function toFileInfo(row: Awaited<ReturnType<typeof getFileById>> & {}): FileInfo
     createdAt: row!.createdAt,
   };
 }
-
-export { updateFileStorageRef };

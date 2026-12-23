@@ -1,0 +1,262 @@
+import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { eq } from "drizzle-orm";
+import { db } from "../../shared/db";
+import { redis } from "../../lib/redis";
+import { categories, files } from "../files/schema";
+import { cleanupAuthKeysForUser } from "../auth/test-helpers";
+import { handleCallbackQuery, handleFile, handleText } from "./service";
+import { claimUpdate } from "./queries";
+import { seenUpdates } from "./schema";
+import { inArray } from "drizzle-orm";
+import {
+  addFileToSession,
+  clearSession,
+  getSession,
+  setSession,
+  UploadStep,
+  type PendingFile,
+} from "./session";
+
+// Clearly-fake chat ids so these tests never touch real sessions or catalog data.
+const PRIVATE_CHAT = 900000007;
+const GROUP_CHAT = -900000008;
+
+type TgCall = { method: string; body: Record<string, unknown> };
+let tgCalls: TgCall[] = [];
+const originalFetch = globalThis.fetch;
+const originalBotToken = process.env.BOT_TOKEN;
+
+// Only the Telegram Bot API goes through fetch (Postgres/Redis use sockets), so this captures
+// every outgoing bot message without touching the real database.
+beforeEach(() => {
+  tgCalls = [];
+  process.env.BOT_TOKEN = "dummy-token";
+  globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+    const method = String(url).split("/").pop()!;
+    tgCalls.push({ method, body: JSON.parse(String(init?.body ?? "{}")) });
+    // createForumTopic answers with a thread id, like the real API; other methods with a message.
+    const result = method === "createForumTopic" ? { message_thread_id: 77 } : { message_id: 1 };
+    return new Response(JSON.stringify({ ok: true, result }));
+  }) as unknown as typeof fetch;
+});
+
+afterEach(async () => {
+  globalThis.fetch = originalFetch;
+  process.env.BOT_TOKEN = originalBotToken;
+  await clearSession(PRIVATE_CHAT);
+  await clearSession(GROUP_CHAT);
+  await db.delete(files).where(eq(files.userId, PRIVATE_CHAT));
+  await db.delete(categories).where(eq(categories.userId, PRIVATE_CHAT));
+  await cleanupAuthKeysForUser(GROUP_CHAT);
+});
+
+function documentMsg(fileName: string, chatId = PRIVATE_CHAT) {
+  return {
+    message_id: 42,
+    chat: { id: chatId, type: "private" },
+    document: {
+      file_id: "fid",
+      file_unique_id: `bot-test-${Date.now()}-${Math.random()}`,
+      file_name: fileName,
+      mime_type: "application/pdf",
+      file_size: 10,
+    },
+  };
+}
+
+function pending(name: string): PendingFile {
+  return {
+    fileId: `fid-${name}`,
+    fileUniqueId: `fuid-${name}`,
+    fileName: name,
+    fileType: "document",
+    mimeType: null,
+    fileSize: 1,
+    originalChatId: String(PRIVATE_CHAT),
+    originalMessageId: 1,
+    caption: null,
+  };
+}
+
+describe("bot — user text in formatted messages", () => {
+  test("file names with Markdown/HTML characters are sent as escaped HTML", async () => {
+    await handleFile(
+      PRIVATE_CHAT,
+      PRIVATE_CHAT,
+      documentMsg("laporan_final *v2* <draft>.pdf"),
+      false,
+    );
+
+    const sent = tgCalls.find((c) => c.method === "sendMessage");
+    expect(sent?.body.parse_mode).toBe("HTML");
+    expect(String(sent?.body.text)).toContain("laporan_final *v2* &lt;draft&gt;.pdf");
+
+    const session = await getSession(PRIVATE_CHAT);
+    expect(session?.files).toHaveLength(1);
+  });
+});
+
+describe("bot — commands during an upload", () => {
+  test("/cancel while choosing a category cancels instead of creating a '/cancel' category", async () => {
+    await handleFile(PRIVATE_CHAT, PRIVATE_CHAT, documentMsg("a.pdf"), false);
+    expect((await getSession(PRIVATE_CHAT))?.step).toBe(UploadStep.AwaitingCategory);
+
+    await handleText(PRIVATE_CHAT, PRIVATE_CHAT, "/cancel");
+
+    expect(await getSession(PRIVATE_CHAT)).toBeUndefined();
+    const created = await db.select().from(categories).where(eq(categories.userId, PRIVATE_CHAT));
+    expect(created).toHaveLength(0);
+  });
+
+  test("plain text while choosing a category still creates that category", async () => {
+    await handleFile(PRIVATE_CHAT, PRIVATE_CHAT, documentMsg("b.pdf"), false);
+    await handleText(PRIVATE_CHAT, PRIVATE_CHAT, "Bot Test Category");
+
+    const created = await db.select().from(categories).where(eq(categories.userId, PRIVATE_CHAT));
+    expect(created.map((c) => c.name)).toEqual(["Bot Test Category"]);
+    expect((await getSession(PRIVATE_CHAT))?.step).toBe(UploadStep.AwaitingTags);
+  });
+});
+
+describe("bot — session file list", () => {
+  test("setSession with a stale copy keeps files appended concurrently (album race)", async () => {
+    await setSession(PRIVATE_CHAT, {
+      step: UploadStep.AwaitingCategory,
+      files: [],
+      skippedFiles: [],
+      userId: PRIVATE_CHAT,
+      threadId: null,
+      categoryId: null,
+      categoryName: null,
+      tagIds: [],
+      eventDate: null,
+      keyboardMessageId: null,
+    });
+    await addFileToSession(PRIVATE_CHAT, pending("1.jpg"));
+    const stale = (await getSession(PRIVATE_CHAT))!;
+
+    // More album photos arrive while the category tap is being processed...
+    await addFileToSession(PRIVATE_CHAT, pending("2.jpg"));
+    await addFileToSession(PRIVATE_CHAT, pending("3.jpg"));
+
+    // ...and the handler then persists its older in-memory copy.
+    stale.step = UploadStep.AwaitingTags;
+    await setSession(PRIVATE_CHAT, stale);
+
+    const after = (await getSession(PRIVATE_CHAT))!;
+    expect(after.step).toBe(UploadStep.AwaitingTags);
+    expect(after.files.map((f) => f.fileName)).toEqual(["1.jpg", "2.jpg", "3.jpg"]);
+  });
+
+  test("adding a file keeps the session alive as long as its file list (no stale batch leak)", async () => {
+    await setSession(PRIVATE_CHAT, {
+      step: UploadStep.AwaitingCategory,
+      files: [],
+      skippedFiles: [],
+      userId: PRIVATE_CHAT,
+      threadId: null,
+      categoryId: null,
+      categoryName: null,
+      tagIds: [],
+      eventDate: null,
+      keyboardMessageId: null,
+    });
+    // Simulate a session that is about to expire, then a late file arriving.
+    await redis.expire(`session:upload:${PRIVATE_CHAT}`, 5);
+    await addFileToSession(PRIVATE_CHAT, pending("late.jpg"));
+
+    const metaTtl = await redis.ttl(`session:upload:${PRIVATE_CHAT}`);
+    const filesTtl = await redis.ttl(`session:upload:files:${PRIVATE_CHAT}`);
+    expect(metaTtl).toBeGreaterThan(5);
+    expect(Math.abs(metaTtl - filesTtl)).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("bot — group namespace", () => {
+  test("/login in a group without topics issues the code for the group, where its files live", async () => {
+    const memberId = 900000009;
+    await handleText(GROUP_CHAT, memberId, "/login", null);
+
+    expect(await redis.get(`auth:login_code_by_user:${GROUP_CHAT}`)).not.toBeNull();
+    expect(await redis.get(`auth:login_code_by_user:${memberId}`)).toBeNull();
+  });
+});
+
+describe("bot — callback buttons", () => {
+  test("the page-counter (noop) button is acknowledged and does not reply 'Session expired'", async () => {
+    await handleCallbackQuery(PRIVATE_CHAT, PRIVATE_CHAT, "noop", 5, null, "cb-1");
+    expect(tgCalls.map((c) => c.method)).toEqual(["answerCallbackQuery"]);
+  });
+
+  test("regular buttons are acknowledged immediately so Telegram's spinner stops", async () => {
+    await handleCallbackQuery(PRIVATE_CHAT, PRIVATE_CHAT, "cat:does-not-matter", 5, null, "cb-2");
+    expect(tgCalls[0]?.method).toBe("answerCallbackQuery");
+  });
+
+  test("long category lists are paged, and the page button edits the tapped message", async () => {
+    await db
+      .insert(categories)
+      .values(
+        Array.from({ length: 10 }, (_, i) => ({
+          userId: PRIVATE_CHAT,
+          name: `Cat ${String(i).padStart(2, "0")}`,
+        })),
+      );
+    await handleFile(PRIVATE_CHAT, PRIVATE_CHAT, documentMsg("c.pdf"), false);
+
+    const first = tgCalls.find((c) => c.method === "sendMessage")!;
+    const firstRows = (first.body.reply_markup as { inline_keyboard: { text: string }[][] })
+      .inline_keyboard;
+    expect(firstRows.flat().filter((b) => b.text.startsWith("Cat "))).toHaveLength(8);
+
+    tgCalls = [];
+    await handleCallbackQuery(PRIVATE_CHAT, PRIVATE_CHAT, "catpg:1", 77, null, "cb-3");
+    const edit = tgCalls.find((c) => c.method === "editMessageReplyMarkup")!;
+    expect(edit.body.message_id).toBe(77);
+    const rows = (edit.body.reply_markup as { inline_keyboard: { text: string }[][] })
+      .inline_keyboard;
+    expect(
+      rows
+        .flat()
+        .filter((b) => b.text.startsWith("Cat "))
+        .map((b) => b.text),
+    ).toEqual(["Cat 08", "Cat 09"]);
+  });
+});
+
+describe("bot — photo previews", () => {
+  test("a photo keeps a small size for dashboard thumbnails alongside the full-size file", async () => {
+    await handleFile(
+      PRIVATE_CHAT,
+      PRIVATE_CHAT,
+      {
+        message_id: 43,
+        chat: { id: PRIVATE_CHAT, type: "private" },
+        photo: [
+          { file_id: "s90", file_unique_id: "u90" },
+          { file_id: "m320", file_unique_id: "u320" },
+          { file_id: "x1280", file_unique_id: `u1280-${Date.now()}` },
+        ],
+      },
+      false,
+    );
+    const [file] = (await getSession(PRIVATE_CHAT))!.files;
+    expect(file?.fileId).toBe("x1280");
+    expect(file?.thumbFileId).toBe("m320");
+  });
+});
+
+describe("bot — webhook redelivery", () => {
+  const ids = [990000001, 990000002];
+  afterEach(async () => {
+    await db.delete(seenUpdates).where(inArray(seenUpdates.updateId, ids));
+  });
+
+  test("an update is claimed once, even when redeliveries race", async () => {
+    expect(await claimUpdate(ids[0]!)).toBe(true);
+    expect(await claimUpdate(ids[0]!)).toBe(false);
+
+    const raced = await Promise.all(Array.from({ length: 5 }, () => claimUpdate(ids[1]!)));
+    expect(raced.filter(Boolean)).toHaveLength(1);
+  });
+});

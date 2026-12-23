@@ -41,8 +41,13 @@
 	let thumbnailUrl = $state<string | null>(null);
 	let thumbnailLoading = $state(false);
 
+	// Depend on primitives, not the `file` object: toggling favorite replaces the
+	// object and would otherwise refetch the thumbnail.
+	const fileId = $derived(file.id);
+	const isPhoto = $derived(file.fileType === 'photo');
+
 	$effect(() => {
-		if (file.fileType !== 'photo') {
+		if (!isPhoto) {
 			thumbnailUrl = null;
 			thumbnailLoading = false;
 			return;
@@ -50,7 +55,7 @@
 		thumbnailLoading = true;
 		let cancelled = false;
 		let objectUrl: string | null = null;
-		fetchBlobUrl(`/files/${file.id}/thumbnail`)
+		fetchBlobUrl(`/files/${fileId}/thumbnail`)
 			.then((url) => {
 				if (cancelled) {
 					URL.revokeObjectURL(url);
@@ -109,9 +114,18 @@
 
 		<div class="mt-2 flex items-center justify-between gap-1">
 			{#if categoryName}
-				<Badge class={['gap-1 rounded-full font-normal', accent.bg, accent.text, accent.dark]}>
-					<span class={['size-1.5 rounded-full', accent.bar]}></span>
-					{categoryName}
+				<!-- min-w-0 + shrink: a long category name truncates instead of pushing the buttons out -->
+				<Badge
+					class={[
+						'min-w-0 shrink gap-1 rounded-full font-normal',
+						accent.bg,
+						accent.text,
+						accent.dark
+					]}
+					title={categoryName}
+				>
+					<span class={['size-1.5 shrink-0 rounded-full', accent.bar]}></span>
+					<span class="truncate">{categoryName}</span>
 				</Badge>
 			{:else}
 				<span></span>

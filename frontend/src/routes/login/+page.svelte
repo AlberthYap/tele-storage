@@ -20,10 +20,13 @@
 			await goto(resolve('/'));
 		} catch (err) {
 			if (err instanceof ApiError) {
-				error =
-					err.code === 'RATE_LIMITED'
-						? 'Terlalu banyak percobaan. Coba lagi sebentar lagi.'
-						: 'Kode salah atau sudah kadaluarsa.';
+				if (err.code === 'RATE_LIMITED') {
+					error = 'Terlalu banyak percobaan. Coba lagi sebentar lagi.';
+				} else if (err.status === 401) {
+					error = 'Kode salah atau sudah kadaluarsa.';
+				} else {
+					error = 'Terjadi kesalahan server. Coba lagi.';
+				}
 			} else {
 				error = 'Gagal menghubungi server.';
 			}
@@ -52,6 +55,8 @@
 				<Input
 					bind:value={code}
 					inputmode="numeric"
+					autocomplete="one-time-code"
+					aria-label="Kode login 6 digit"
 					maxlength={6}
 					placeholder="123456"
 					autofocus

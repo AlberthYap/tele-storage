@@ -32,21 +32,36 @@ async function rawRequest(path: string, init: RequestInit): Promise<Response> {
 
 let refreshing: Promise<boolean> | null = null;
 
+async function refreshOnce(): Promise<boolean> {
+	// Another tab may already have rotated the (single-use) refresh token.
+	if (auth.adoptNewerStoredTokens()) return true;
+	const refreshToken = auth.refreshToken;
+	if (!refreshToken) return false;
+
+	const res = await fetch(`${PUBLIC_API_BASE_URL}/auth/refresh`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ refreshToken })
+	});
+	if (!res.ok) {
+		// Only a rejected token ends the session; transient 5xx/429 keep it. A 401 can also mean
+		// another tab rotated the token mid-flight — use its tokens rather than logging out.
+		if (res.status === 401 && !auth.adoptNewerStoredTokens()) auth.clear();
+		return res.status === 401 && auth.isAuthenticated;
+	}
+	auth.setTokens((await res.json()) as TokenPair);
+	return true;
+}
+
 async function tryRefresh(): Promise<boolean> {
 	if (!auth.refreshToken) return false;
 	refreshing ??= (async () => {
 		try {
-			const res = await fetch(`${PUBLIC_API_BASE_URL}/auth/refresh`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ refreshToken: auth.refreshToken })
-			});
-			if (!res.ok) {
-				auth.clear();
-				return false;
+			// Web Locks serialise refreshes across tabs; the waiting tab then adopts the rotated pair.
+			if (typeof navigator !== 'undefined' && navigator.locks) {
+				return await navigator.locks.request('tfv-refresh', refreshOnce);
 			}
-			auth.setTokens((await res.json()) as TokenPair);
-			return true;
+			return await refreshOnce();
 		} finally {
 			refreshing = null;
 		}
@@ -114,6 +129,8 @@ export async function login(code: string): Promise<TokenPair> {
 }
 
 export async function logout(): Promise<void> {
+	// Let an in-flight refresh settle first, otherwise it would write fresh tokens after clear().
+	if (refreshing) await refreshing.catch(() => false);
 	if (auth.refreshToken) {
 		await fetch(`${PUBLIC_API_BASE_URL}/auth/logout`, {
 			method: 'POST',

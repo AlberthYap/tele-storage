@@ -1,11 +1,13 @@
 <script lang="ts">
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import { onMount, onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Input } from '$lib/components/ui/input/index.js';
 	import * as Select from '$lib/components/ui/select/index.js';
 	import { Skeleton } from '$lib/components/ui/skeleton/index.js';
 	import FileCard from '$lib/components/app/file-card.svelte';
 	import { searchFiles, getCategories, getTags, setFavorite, resendFile } from '$lib/api/files';
+	import { ApiError } from '$lib/api/client';
 	import type { CategoryInfo, FileInfo, TagInfo } from '$lib/api/types';
 
 	let items = $state<FileInfo[]>([]);
@@ -16,12 +18,18 @@
 	let tagId = $state<string>('');
 	let loading = $state(true);
 	let error = $state<string | null>(null);
+	let notice = $state<string | null>(null);
 	let searchTimer: ReturnType<typeof setTimeout>;
 	onDestroy(() => clearTimeout(searchTimer));
 
 	const categoryName = $derived((id: string | null) => categories.find((c) => c.id === id)?.name);
 
+	// Each load gets a sequence number; only the latest response may update state,
+	// so a slow earlier search can't overwrite results of a newer one.
+	let loadSeq = 0;
+
 	async function load() {
+		const seq = ++loadSeq;
 		error = null;
 		try {
 			const data = await searchFiles({
@@ -29,11 +37,11 @@
 				categoryId: categoryId || undefined,
 				tagIds: tagId ? [tagId] : undefined
 			});
-			items = data.items;
+			if (seq === loadSeq) items = data.items;
 		} catch {
-			error = 'Gagal memuat data. Coba lagi.';
+			if (seq === loadSeq) error = 'Gagal memuat data. Coba lagi.';
 		} finally {
-			loading = false;
+			if (seq === loadSeq) loading = false;
 		}
 	}
 
@@ -43,33 +51,52 @@
 	}
 
 	function onFilterChange() {
+		clearTimeout(searchTimer);
 		void load();
 	}
 
+	const pendingFavorite = new SvelteSet<string>();
+
 	async function handleToggleFavorite(file: FileInfo) {
-		const next = !file.isFavorite;
+		if (pendingFavorite.has(file.id)) return;
+		pendingFavorite.add(file.id);
+		const prev = file.isFavorite;
+		const next = !prev;
 		items = items.map((i) => (i.id === file.id ? { ...i, isFavorite: next } : i));
 		try {
 			await setFavorite(file.id, next);
 		} catch {
-			items = items.map((i) => (i.id === file.id ? { ...i, isFavorite: file.isFavorite } : i));
+			items = items.map((i) => (i.id === file.id ? { ...i, isFavorite: prev } : i));
+			error = 'Gagal mengubah favorit. Coba lagi.';
+		} finally {
+			pendingFavorite.delete(file.id);
 		}
 	}
 
 	async function handleResend(file: FileInfo) {
-		await resendFile(file.id);
+		error = null;
+		notice = null;
+		try {
+			await resendFile(file.id);
+			notice = `"${file.fileName}" dikirim ulang ke Telegram.`;
+		} catch (err) {
+			error =
+				err instanceof ApiError && err.code === 'TELEGRAM_ERROR'
+					? 'Gagal mengirim ulang ke Telegram. Coba lagi.'
+					: 'Gagal mengirim ulang file.';
+		}
 	}
 
 	onMount(async () => {
 		loading = true;
-		try {
-			[categories, tags] = await Promise.all([getCategories(), getTags()]);
-		} catch {
-			error = 'Gagal memuat kategori/tag. Coba lagi.';
-			loading = false;
-			return;
-		}
+		// Load filters and files independently: a failing /tags must not hide the file list.
+		const [c, t] = await Promise.allSettled([getCategories(), getTags()]);
+		if (c.status === 'fulfilled') categories = c.value;
+		if (t.status === 'fulfilled') tags = t.value;
 		await load();
+		if (c.status === 'rejected' || t.status === 'rejected') {
+			error = 'Gagal memuat kategori/tag. Coba lagi.';
+		}
 	});
 </script>
 
@@ -79,7 +106,8 @@
 		<Input
 			bind:value={q}
 			oninput={onInput}
-			placeholder="Cari nama file, caption, kategori, atau tag..."
+			aria-label="Cari file"
+			placeholder="Cari nama file atau caption..."
 			class="h-11 rounded-full pl-11"
 		/>
 	</div>
@@ -117,7 +145,9 @@
 	</div>
 
 	{#if error}
-		<p class="text-sm text-destructive">{error}</p>
+		<p class="text-sm text-destructive" role="alert">{error}</p>
+	{:else if notice}
+		<p class="text-sm text-muted-foreground" role="status">{notice}</p>
 	{/if}
 
 	{#if loading}

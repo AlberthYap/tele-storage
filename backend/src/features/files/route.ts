@@ -50,6 +50,17 @@ function unwrap<T>(r: ServiceResult<T>, set: { status?: number | string }): T | 
   return r.error;
 }
 
+// Non-UUID ids would otherwise reach Postgres and fail with a 500 (invalid input syntax for uuid).
+const idParams = t.Object({ id: t.String({ format: "uuid" }) });
+const uuidList = t.String({ pattern: "^[0-9a-fA-F-]{36}(,[0-9a-fA-F-]{36})*$" });
+const pageLimit = t.Optional(t.Numeric({ minimum: 1, maximum: 100 }));
+const isoDate = t.Optional(t.String({ format: "date" }));
+const isoDateTime = t.Optional(
+  t.Union([t.String({ format: "date" }), t.String({ format: "date-time" })]),
+);
+
+const nameBody = t.Object({ name: t.String({ minLength: 1, maxLength: 100, pattern: "\\S" }) });
+
 export const filesRoute = new Elysia()
   .use(auth)
 
@@ -68,42 +79,48 @@ export const filesRoute = new Elysia()
         eventDateTo: query.eventDateTo,
         uploadDateFrom: query.uploadDateFrom,
         uploadDateTo: query.uploadDateTo,
-        limit: Math.min(Number(query.limit ?? 20), 100),
-        offset: Number(query.offset ?? 0),
+        limit: query.limit ?? 20,
+        offset: query.offset ?? 0,
       });
     },
     {
       query: t.Object({
         q: t.Optional(t.String()),
-        categoryId: t.Optional(t.String()),
-        tagIds: t.Optional(t.String()), // comma-separated UUIDs
+        categoryId: t.Optional(t.String({ format: "uuid" })),
+        tagIds: t.Optional(uuidList), // comma-separated UUIDs
         fileType: t.Optional(t.String()),
-        eventDateFrom: t.Optional(t.String()),
-        eventDateTo: t.Optional(t.String()),
-        uploadDateFrom: t.Optional(t.String()),
-        uploadDateTo: t.Optional(t.String()),
-        limit: t.Optional(t.String()),
-        offset: t.Optional(t.String()),
+        eventDateFrom: isoDate,
+        eventDateTo: isoDate,
+        uploadDateFrom: isoDateTime,
+        uploadDateTo: isoDateTime,
+        limit: pageLimit,
+        offset: t.Optional(t.Numeric({ minimum: 0 })),
       }),
     },
   )
 
-  .get(
-    "/files/recent",
-    async ({ query, userId }) => listRecent(userId!, Math.min(Number(query.limit ?? 20), 100)),
-    { query: t.Object({ limit: t.Optional(t.String()) }) },
-  )
-
-  .get("/files/favorites", async ({ userId }) => listFavorites(userId!))
-
-  .get("/files/:id", async ({ params, set }) => unwrap(await getFileDetail(params.id), set), {
-    params: t.Object({ id: t.String() }),
+  .get("/files/recent", async ({ query, userId }) => listRecent(userId!, query.limit ?? 20), {
+    query: t.Object({ limit: pageLimit }),
   })
 
   .get(
+    "/files/favorites",
+    async ({ query, userId }) => listFavorites(userId!, query.limit ?? 20, query.offset ?? 0),
+    { query: t.Object({ limit: pageLimit, offset: t.Optional(t.Numeric({ minimum: 0 })) }) },
+  )
+
+  .get(
+    "/files/:id",
+    async ({ params, userId, set }) => unwrap(await getFileDetail(params.id, userId!), set),
+    {
+      params: idParams,
+    },
+  )
+
+  .get(
     "/files/:id/thumbnail",
-    async ({ params, set }) => {
-      const r = await getThumbnail(params.id);
+    async ({ params, userId, set }) => {
+      const r = await getThumbnail(params.id, userId!);
       if (!r.ok) return unwrap(r, set);
       return new Response(r.value.body, {
         headers: {
@@ -113,31 +130,32 @@ export const filesRoute = new Elysia()
         },
       });
     },
-    { params: t.Object({ id: t.String() }) },
+    { params: idParams },
   )
 
   .post(
     "/files/:id/resend",
     async ({ params, userId, set }) => unwrap(await resendFile(params.id, userId!), set),
-    { params: t.Object({ id: t.String() }) },
+    { params: idParams },
   )
 
   .patch(
     "/files/:id/favorite",
-    async ({ params, body, set }) => unwrap(await setFavorite(params.id, body.isFavorite), set),
-    { params: t.Object({ id: t.String() }), body: t.Object({ isFavorite: t.Boolean() }) },
+    async ({ params, body, userId, set }) =>
+      unwrap(await setFavorite(params.id, userId!, body.isFavorite), set),
+    { params: idParams, body: t.Object({ isFavorite: t.Boolean() }) },
   )
 
   .delete(
     "/files/:id",
-    async ({ params, set }) => {
-      const r = await removeFile(params.id);
+    async ({ params, userId, set }) => {
+      const r = await removeFile(params.id, userId!);
       const value = unwrap(r, set);
       if (!r.ok) return value;
       set.status = 204;
       return null;
     },
-    { params: t.Object({ id: t.String() }) },
+    { params: idParams },
   )
 
   // ── Categories ───────────────────────────────────────────────────────────
@@ -146,25 +164,26 @@ export const filesRoute = new Elysia()
   .post(
     "/categories",
     async ({ body, userId, set }) => unwrap(await createCategory(userId!, body.name), set),
-    { body: t.Object({ name: t.String() }) },
+    { body: nameBody },
   )
 
   .patch(
     "/categories/:id",
-    async ({ params, body, set }) => unwrap(await updateCategory(params.id, body.name), set),
-    { params: t.Object({ id: t.String() }), body: t.Object({ name: t.String() }) },
+    async ({ params, body, userId, set }) =>
+      unwrap(await updateCategory(params.id, userId!, body.name), set),
+    { params: idParams, body: nameBody },
   )
 
   .delete(
     "/categories/:id",
-    async ({ params, set }) => {
-      const r = await removeCategory(params.id);
+    async ({ params, userId, set }) => {
+      const r = await removeCategory(params.id, userId!);
       const value = unwrap(r, set);
       if (!r.ok) return value;
       set.status = 204;
       return null;
     },
-    { params: t.Object({ id: t.String() }) },
+    { params: idParams },
   )
 
   // ── Tags ─────────────────────────────────────────────────────────────────
@@ -173,14 +192,14 @@ export const filesRoute = new Elysia()
   .post(
     "/tags",
     async ({ body, userId, set }) => unwrap(await createTag(userId!, body.name), set),
-    { body: t.Object({ name: t.String() }) },
+    { body: nameBody },
   )
 
   .patch(
     "/tags/:id",
     async ({ params, body, userId, set }) =>
       unwrap(await updateTag(params.id, userId!, body.name), set),
-    { params: t.Object({ id: t.String() }), body: t.Object({ name: t.String() }) },
+    { params: idParams, body: nameBody },
   )
 
   .delete(
@@ -192,7 +211,7 @@ export const filesRoute = new Elysia()
       set.status = 204;
       return null;
     },
-    { params: t.Object({ id: t.String() }) },
+    { params: idParams },
   )
 
   // ── Stats ────────────────────────────────────────────────────────────────

@@ -32,8 +32,11 @@ async function issueTokenPair(userId: number): Promise<TokenPair> {
   };
 }
 
-export async function login(code: string): Promise<TokenPair | "RATE_LIMITED" | null> {
-  const allowed = await registerLoginAttempt();
+export async function login(
+  code: string,
+  clientIp?: string,
+): Promise<TokenPair | "RATE_LIMITED" | null> {
+  const allowed = await registerLoginAttempt(clientIp);
   if (!allowed) return "RATE_LIMITED";
   const userId = await consumeLoginCode(code);
   if (!userId) return null;

@@ -36,7 +36,7 @@ describe("files/service categories", () => {
     expect(cat.ok).toBe(true);
     if (!cat.ok) return;
 
-    const result = await updateCategory(cat.value.id, "Test Cat Rename OK After");
+    const result = await updateCategory(cat.value.id, TEST_USER, "Test Cat Rename OK After");
     expect(result.ok).toBe(true);
 
     const row = await getCategoryById(cat.value.id);
@@ -49,7 +49,7 @@ describe("files/service categories", () => {
     expect(a.ok && b.ok).toBe(true);
     if (!a.ok || !b.ok) return;
 
-    const result = await updateCategory(b.value.id, "Test Cat Rename A");
+    const result = await updateCategory(b.value.id, TEST_USER, "Test Cat Rename A");
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe("CONFLICT");
   });
@@ -77,18 +77,18 @@ describe("files/service categories", () => {
     });
     expect(fileId).not.toBeNull();
 
-    const blocked = await removeCategory(cat.value.id);
+    const blocked = await removeCategory(cat.value.id, TEST_USER);
     expect(blocked.ok).toBe(false);
     if (!blocked.ok) expect(blocked.error.code).toBe("CONFLICT");
 
     await db.delete(files).where(eq(files.id, fileId!));
 
-    const ok = await removeCategory(cat.value.id);
+    const ok = await removeCategory(cat.value.id, TEST_USER);
     expect(ok.ok).toBe(true);
   });
 
   test("removeCategory returns NOT_FOUND for an unknown id", async () => {
-    const result = await removeCategory("00000000-0000-0000-0000-000000000000");
+    const result = await removeCategory("00000000-0000-0000-0000-000000000000", TEST_USER);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe("NOT_FOUND");
   });

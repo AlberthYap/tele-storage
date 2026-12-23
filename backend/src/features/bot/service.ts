@@ -1,6 +1,5 @@
 import {
   ingestFile,
-  updateFileStorageRef,
   listCategories,
   listTags,
   createCategory,
@@ -54,11 +53,13 @@ import {
   browseNavKeyboard,
   manageListKeyboard,
   manageConfirmDeleteKeyboard,
+  pageContaining,
   CB,
 } from "./keyboards";
 import {
   sendMessage,
   editMessageText,
+  editMessageReplyMarkup,
   copyMessage,
   createForumTopic,
   sendFileMessage,
@@ -74,6 +75,11 @@ import { logger } from "../../lib/logger";
 
 const STORAGE_CHAT_ID = () => Number(process.env.STORAGE_CHAT_ID!);
 
+// User-controlled text (file/category/tag names) must be escaped before going into a formatted
+// message: a lone `_` or `*` in legacy Markdown makes Telegram reject the whole message.
+const esc = (s: string): string =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 export const isAuthorized = (chatId: number): boolean =>
   (process.env.AUTHORIZED_CHAT_IDS ?? "")
     .split(",")
@@ -85,10 +91,27 @@ export const isAuthorized = (chatId: number): boolean =>
 const getDbUserId = (chatId: number, fromId: number, isGroup: boolean): number =>
   isGroup ? chatId : fromId;
 
+// Telegram group/supergroup chat ids are always negative, private chats positive. Using this
+// (not "has a topic thread") keeps commands in the same namespace handleFile saved files under —
+// a group without topics, or its General topic, has no threadId but is still a group.
+const isGroupChat = (chatId: number): boolean => chatId < 0;
+
 // Tracks files from the most-recent save per chat so the favorite keyboard can be edited in-place.
 type SavedFileEntry = { id: string; fileName: string; isFavorite: boolean };
 type PostSaveState = { messageId: number; files: SavedFileEntry[] };
-const postSaveStates = new Map<number, PostSaveState>();
+// Kept in Redis, not process memory: on serverless (Vercel) the next button tap usually lands
+// on a different/cold instance that would have an empty Map and silently ignore the tap.
+const POST_SAVE_TTL = 24 * 60 * 60;
+const postSaveKey = (chatId: number) => `postsave:${chatId}`;
+
+async function getPostSaveState(chatId: number): Promise<PostSaveState | null> {
+  const raw = await redis.get(postSaveKey(chatId));
+  return raw ? (JSON.parse(raw) as PostSaveState) : null;
+}
+
+async function setPostSaveState(chatId: number, state: PostSaveState): Promise<void> {
+  await redis.set(postSaveKey(chatId), JSON.stringify(state), "EX", POST_SAVE_TTL);
+}
 
 // ─── Telegram media types ─────────────────────────────────────────────────────
 
@@ -126,12 +149,15 @@ function parseFile(msg: Record<string, unknown>, chatId: number): PendingFile | 
 
   if (msg.photo) {
     const sizes = msg.photo as TgPhotoSize[];
-    // Telegram sends multiple sizes; last = highest resolution
+    // Telegram sends multiple sizes, smallest first; last = highest resolution. The second size
+    // (~320px) is plenty for the dashboard grid and much cheaper to proxy than the original.
     const best = sizes[sizes.length - 1]!;
+    const thumb = sizes[Math.min(1, sizes.length - 1)]!;
     return {
       ...base,
       fileId: best.file_id,
       fileUniqueId: best.file_unique_id,
+      thumbFileId: thumb.file_id,
       fileName: `photo-${Date.now()}.jpg`,
       fileType: "photo",
       mimeType: "image/jpeg",
@@ -183,7 +209,7 @@ export async function handleFile(
   const dbUserId = getDbUserId(chatId, userId, isGroup);
   const tOpts = threadId ? { message_thread_id: threadId } : {};
   const [duplicate, existing] = await Promise.all([
-    getFileByUniqueId(file.fileUniqueId),
+    getFileByUniqueId(dbUserId, file.fileUniqueId),
     getSession(chatId),
   ]);
 
@@ -199,8 +225,8 @@ export async function handleFile(
   }
 
   if (duplicate) {
-    await sendMessage(chatId, `⚠️ *${file.fileName}* sudah pernah disimpan, dilewati.`, {
-      parse_mode: "Markdown",
+    await sendMessage(chatId, `⚠️ <b>${esc(file.fileName)}</b> sudah pernah disimpan, dilewati.`, {
+      parse_mode: "HTML",
       ...tOpts,
     });
     return;
@@ -217,8 +243,8 @@ export async function handleFile(
     ]);
     const kbMsg = await sendMessage(
       chatId,
-      `📦 *${file.fileName}*\n_Kirim file lagi untuk batch._\n\n📅 Event date (opsional):`,
-      { parse_mode: "Markdown", reply_markup: eventDateKeyboard(), ...tOpts },
+      `📦 <b>${esc(file.fileName)}</b>\n<i>Kirim file lagi untuk batch.</i>\n\n📅 Event date (opsional):`,
+      { parse_mode: "HTML", reply_markup: eventDateKeyboard(), ...tOpts },
     );
     const { created: topicCreated, session: topicSession } = await initSession(chatId, {
       step: UploadStep.AwaitingEventDate,
@@ -240,8 +266,8 @@ export async function handleFile(
   const userCategories = await listCategories(dbUserId);
   const kbMsg = await sendMessage(
     chatId,
-    `📦 *${file.fileName}*\n_Kirim file lagi untuk batch._\n\nPilih kategori:`,
-    { parse_mode: "Markdown", reply_markup: categoryKeyboard(userCategories) },
+    `📦 <b>${esc(file.fileName)}</b>\n<i>Kirim file lagi untuk batch.</i>\n\nPilih kategori:`,
+    { parse_mode: "HTML", reply_markup: categoryKeyboard(userCategories) },
   );
   const { created, session: activeSession } = await initSession(chatId, {
     step: UploadStep.AwaitingCategory,
@@ -292,6 +318,38 @@ async function updateSessionKeyboard(chatId: number, session: UploadSession, cou
 
 // ─── handleCallbackQuery ──────────────────────────────────────────────────────
 
+// Re-renders a paged category/tag picker on the tapped message, keeping the current selection.
+async function handleListPage(chatId: number, messageId: number, data: string) {
+  const page = (prefix: string) => Number(data.slice(prefix.length)) || 0;
+
+  if (data.startsWith(CB.CAT_PAGE_PREFIX) || data.startsWith(CB.TAG_PAGE_PREFIX)) {
+    const session = await getSession(chatId);
+    if (!session) return;
+    const markup = data.startsWith(CB.CAT_PAGE_PREFIX)
+      ? categoryKeyboard(await listCategories(session.userId), page(CB.CAT_PAGE_PREFIX))
+      : tagsKeyboard(await listTags(session.userId), session.tagIds, page(CB.TAG_PAGE_PREFIX));
+    await editMessageReplyMarkup(chatId, messageId, markup);
+    return;
+  }
+
+  const browse = await getBrowseSession(chatId);
+  if (!browse) return;
+  if (data.startsWith(CB.BCAT_PAGE_PREFIX)) {
+    const [flag, n] = data.slice(CB.BCAT_PAGE_PREFIX.length).split(":");
+    const categories = await listCategories(browse.userId);
+    const markup = browseCategoryKeyboard(
+      categories,
+      { showSkipAll: flag === "s" },
+      Number(n) || 0,
+    );
+    await editMessageReplyMarkup(chatId, messageId, markup);
+    return;
+  }
+  const userTags = await listTags(browse.userId);
+  const markup = browseTagsKeyboard(userTags, browse.tagIds, page(CB.BTAG_PAGE_PREFIX));
+  await editMessageReplyMarkup(chatId, messageId, markup);
+}
+
 export async function handleCallbackQuery(
   chatId: number,
   userId: number,
@@ -300,7 +358,34 @@ export async function handleCallbackQuery(
   threadId: number | null = null,
   callbackQueryId?: string,
 ) {
-  void messageId;
+  // Decorative buttons only need the spinner dismissed — never fall through to the upload
+  // branch, which would reply "Session expired".
+  if (data === CB.NOOP) {
+    if (callbackQueryId) await answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  // Telegram shows a spinner until a callback is answered (~15s timeout). Ack right away;
+  // CONFIRM_SAVE is the exception because it answers itself with a status toast.
+  if (callbackQueryId && data !== CB.CONFIRM_SAVE) await answerCallbackQuery(callbackQueryId);
+
+  return dispatchCallback(chatId, userId, data, messageId, threadId, callbackQueryId);
+}
+
+async function dispatchCallback(
+  chatId: number,
+  userId: number,
+  data: string,
+  messageId: number,
+  threadId: number | null,
+  callbackQueryId?: string,
+) {
+  if (
+    data.startsWith(CB.CAT_PAGE_PREFIX) ||
+    data.startsWith(CB.TAG_PAGE_PREFIX) ||
+    data.startsWith(CB.BCAT_PAGE_PREFIX) ||
+    data.startsWith(CB.BTAG_PAGE_PREFIX)
+  )
+    return handleListPage(chatId, messageId, data);
 
   // Manage flow (rename/delete category & tag)
   if (
@@ -309,7 +394,8 @@ export async function handleCallbackQuery(
     data.startsWith(CB.MGT_PAGE_PREFIX) ||
     data === CB.MGT_CONFIRM_DELETE ||
     data === CB.MGT_CANCEL
-  ) return handleManageCallback(chatId, data);
+  )
+    return handleManageCallback(chatId, data);
 
   // Browse flow uses its own session — must be routed before the upload session guard.
   if (data.startsWith(CB.FAV_PREFIX)) return handleFavoriteToggle(chatId, data);
@@ -401,11 +487,11 @@ async function handleTagStep(chatId: number, session: UploadSession, data: strin
       chatId,
       session.keyboardMessageId,
       `🏷 Tag dipilih: ${session.tagIds.length}`,
-      { reply_markup: tagsKeyboard(userTags, session.tagIds) },
+      { reply_markup: tagsKeyboard(userTags, session.tagIds, pageContaining(userTags, tagId)) },
     );
   } else {
     const kbMsg = await sendMessage(chatId, `🏷 Tag dipilih: ${session.tagIds.length}`, {
-      reply_markup: tagsKeyboard(userTags, session.tagIds),
+      reply_markup: tagsKeyboard(userTags, session.tagIds, pageContaining(userTags, tagId)),
       ...tOpts,
     });
     session.keyboardMessageId = kbMsg.message_id;
@@ -458,7 +544,7 @@ async function handleConfirmStep(
     session.tagIds = [];
     session.eventDate = null;
     session.keyboardMessageId = null;
-    const userCategories = await listCategories(userId);
+    const userCategories = await listCategories(session.userId);
     const kbMsg = await sendMessage(chatId, "Pilih kategori:", {
       reply_markup: categoryKeyboard(userCategories),
       ...tOpts,
@@ -501,8 +587,10 @@ export async function handleText(
   // threadId from the message takes priority; fall back to active session's thread
   const resolvedThreadId = threadId ?? session?.threadId ?? null;
   const tOpts = resolvedThreadId ? { message_thread_id: resolvedThreadId } : {};
+  // Commands (e.g. /cancel) must never be consumed as free-text step input like a category name.
+  const isCommand = text.startsWith("/");
 
-  if (session?.step === UploadStep.AwaitingCategory) {
+  if (!isCommand && session?.step === UploadStep.AwaitingCategory) {
     const result = await createCategory(session.userId, text);
     if (!result.ok) {
       await sendMessage(chatId, `❌ ${result.error.message}`, tOpts);
@@ -523,7 +611,7 @@ export async function handleText(
     return;
   }
 
-  if (session?.step === UploadStep.AwaitingTags) {
+  if (!isCommand && session?.step === UploadStep.AwaitingTags) {
     const result = await createTag(session.userId, text);
     if (result.ok) {
       session.tagIds.push(result.value.id);
@@ -533,11 +621,21 @@ export async function handleText(
           chatId,
           session.keyboardMessageId,
           `🏷 Tag dipilih: ${session.tagIds.length}`,
-          { reply_markup: tagsKeyboard(userTags, session.tagIds) },
+          {
+            reply_markup: tagsKeyboard(
+              userTags,
+              session.tagIds,
+              pageContaining(userTags, result.value.id),
+            ),
+          },
         );
       } else {
         const kbMsg = await sendMessage(chatId, `🏷 Tag dipilih: ${session.tagIds.length}`, {
-          reply_markup: tagsKeyboard(userTags, session.tagIds),
+          reply_markup: tagsKeyboard(
+            userTags,
+            session.tagIds,
+            pageContaining(userTags, result.value.id),
+          ),
           ...tOpts,
         });
         session.keyboardMessageId = kbMsg.message_id;
@@ -547,7 +645,7 @@ export async function handleText(
     return;
   }
 
-  if (session?.step === UploadStep.AwaitingEventDate) {
+  if (!isCommand && session?.step === UploadStep.AwaitingEventDate) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
       await sendMessage(chatId, "⚠️ Format salah. Gunakan YYYY-MM-DD, contoh: 2026-11-19", tOpts);
       return;
@@ -560,7 +658,7 @@ export async function handleText(
   }
 
   // Search flow: user typed the search query
-  if (browseSession?.step === BrowseStep.AwaitingQuery) {
+  if (!isCommand && browseSession?.step === BrowseStep.AwaitingQuery) {
     const bOpts = browseSession.threadId ? { message_thread_id: browseSession.threadId } : {};
     browseSession.q = text.trim();
     browseSession.step = BrowseStep.AwaitingCategory;
@@ -574,7 +672,7 @@ export async function handleText(
   }
 
   // Browse flow: user typed a date after clicking "📅 Pilih tanggal"
-  if (browseSession?.step === BrowseStep.AwaitingEventDate) {
+  if (!isCommand && browseSession?.step === BrowseStep.AwaitingEventDate) {
     const bOpts = browseSession.threadId ? { message_thread_id: browseSession.threadId } : {};
     if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
       await sendMessage(chatId, "⚠️ Format salah. Gunakan YYYY-MM-DD, contoh: 2026-11-20", bOpts);
@@ -653,13 +751,13 @@ export async function handleText(
   }
 
   if (text === "/stats") {
-    const dbUserId = getDbUserId(chatId, userId, threadId !== null);
+    const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
     await handleStats(chatId, dbUserId, tOpts);
     return;
   }
 
   if (text === "/login") {
-    const dbUserId = getDbUserId(chatId, userId, threadId !== null);
+    const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
     const result = await issueLoginCode(dbUserId);
     if ("cooldownSeconds" in result) {
       await sendMessage(
@@ -742,7 +840,7 @@ async function handleNewCategory(
     return;
   }
 
-  const dbUserId = isAuthorized(chatId) ? chatId : userId;
+  const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
   const result = await createCategory(dbUserId, name);
   if (!result.ok) {
     await sendMessage(chatId, `❌ ${result.error.message}`, tOpts);
@@ -751,9 +849,14 @@ async function handleNewCategory(
 
   const threadId = await tryCreateForumTopic(result.value.id, name);
   if (threadId) {
+    // Announce in the new topic, and always confirm to whoever ran the command — when it was
+    // typed in a private chat, the storage-group post alone left the user with no reply.
     await sendMessage(STORAGE_CHAT_ID(), `✅ Kategori & topic "${name}" dibuat.`, {
       message_thread_id: threadId,
     });
+    if (chatId !== STORAGE_CHAT_ID()) {
+      await sendMessage(chatId, `✅ Kategori & topic "${name}" dibuat.`, tOpts);
+    }
   } else if (STORAGE_CHAT_ID()) {
     await sendMessage(
       chatId,
@@ -800,7 +903,15 @@ async function saveAll(chatId: number, session: UploadSession) {
   if (!session.categoryId) return;
   const categoryId = session.categoryId;
   const tOpts_ = session.threadId ? { message_thread_id: session.threadId } : {};
-  const total = session.files.length;
+  // The same file sent twice in one batch would otherwise be copied twice and reported as a
+  // partial save ("1 / 2 tersimpan"); keep only the first occurrence.
+  const seenUnique = new Set<string>();
+  const batch = session.files.filter((f) => {
+    if (seenUnique.has(f.fileUniqueId)) return false;
+    seenUnique.add(f.fileUniqueId);
+    return true;
+  });
+  const total = batch.length;
   const progressMsg = await sendMessage(chatId, progressBar(0, total), tOpts_);
   const progressMsgId = progressMsg.message_id;
 
@@ -812,7 +923,7 @@ async function saveAll(chatId: number, session: UploadSession) {
 
   // Paced + per-file error isolation: one flood-wait or failure doesn't abort the whole batch.
   const { succeeded, failed } = await runPaced(
-    session.files,
+    batch,
     async (file) => {
       // If the file was sent directly to the storage group, reuse the original message reference.
       // Otherwise copy it over so the DB always points to a stable message in the storage group.
@@ -839,6 +950,7 @@ async function saveAll(chatId: number, session: UploadSession) {
         fileSize: file.fileSize,
         fileId: file.fileId,
         fileUniqueId: file.fileUniqueId,
+        thumbFileId: file.thumbFileId ?? null,
         storageChatId: refChatId,
         storageMessageId: refMessageId,
         originalChatId: file.originalChatId,
@@ -849,7 +961,6 @@ async function saveAll(chatId: number, session: UploadSession) {
         eventDate: session.eventDate,
       });
       if (!id) return null; // duplicate — nothing to save, not a failure
-      await updateFileStorageRef(id, refChatId, refMessageId);
       const entry: SavedFileEntry = {
         id,
         fileName: file.fileName,
@@ -872,12 +983,21 @@ async function saveAll(chatId: number, session: UploadSession) {
   const failedCount = failed.length;
 
   const tOpts = session.threadId ? { message_thread_id: session.threadId } : {};
-  await editMessageText(chatId, progressMsgId, `✅ ${savedFiles.length} / ${total} file tersimpan.`);
+  await editMessageText(
+    chatId,
+    progressMsgId,
+    `✅ ${savedFiles.length} / ${total} file tersimpan.`,
+  );
   // Remove confirm buttons so user cannot click Simpan again after save completes.
   if (session.keyboardMessageId) {
-    await editMessageText(chatId, session.keyboardMessageId, `📋 *Ringkasan Upload* — tersimpan ✅`, {
-      parse_mode: "Markdown",
-    });
+    await editMessageText(
+      chatId,
+      session.keyboardMessageId,
+      `📋 *Ringkasan Upload* — tersimpan ✅`,
+      {
+        parse_mode: "Markdown",
+      },
+    );
   }
   // Clear session before sending so a file arriving while we await sendMessage starts fresh.
   await clearSession(chatId);
@@ -904,7 +1024,7 @@ async function saveAll(chatId: number, session: UploadSession) {
       reply_markup: favoriteKeyboard(savedFiles),
       ...tOpts,
     });
-    postSaveStates.set(chatId, {
+    await setPostSaveState(chatId, {
       messageId: kbMsg.message_id,
       files: savedFiles,
     });
@@ -922,7 +1042,8 @@ async function startManageFlow(
   const tOpts = threadId ? { message_thread_id: threadId } : {};
   const isCategory = action.includes("category");
   const isRename = action.includes("rename");
-  const items = isCategory ? await listCategories(userId) : await listTags(userId);
+  const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
+  const items = isCategory ? await listCategories(dbUserId) : await listTags(dbUserId);
   if (items.length === 0) {
     await sendMessage(chatId, `Belum ada ${isCategory ? "kategori" : "tag"}.`, tOpts);
     return;
@@ -937,7 +1058,7 @@ async function startManageFlow(
   });
   await setManageSession(chatId, {
     action,
-    userId,
+    userId: dbUserId,
     threadId,
     selectedId: null,
     selectedName: null,
@@ -1003,9 +1124,7 @@ async function handleManageCallback(chatId: number, data: string) {
       }
     } else {
       // Count affected files before showing confirm dialog
-      const fileCount = isCategory
-        ? await countFilesByCategory(id)
-        : await countFilesByTag(id);
+      const fileCount = isCategory ? await countFilesByCategory(id) : await countFilesByTag(id);
 
       if (isCategory && fileCount > 0) {
         // Category can't be deleted while files reference it — block upfront
@@ -1013,9 +1132,9 @@ async function handleManageCallback(chatId: number, data: string) {
           await editMessageText(
             chatId,
             session.listMessageId,
-            `❌ Kategori *"${item.name}"* tidak bisa dihapus — ` +
+            `❌ Kategori <b>"${esc(item.name)}"</b> tidak bisa dihapus — ` +
               `masih dipakai oleh ${fileCount} file.`,
-            { parse_mode: "Markdown" },
+            { parse_mode: "HTML" },
           );
         }
         await clearManageSession(chatId);
@@ -1023,13 +1142,13 @@ async function handleManageCallback(chatId: number, data: string) {
       }
 
       const countNote =
-        fileCount > 0 ? `\n_(asosiasi tag akan dihapus dari ${fileCount} file)_` : "";
+        fileCount > 0 ? `\n<i>(asosiasi tag akan dihapus dari ${fileCount} file)</i>` : "";
       if (session.listMessageId) {
         await editMessageText(
           chatId,
           session.listMessageId,
-          `Hapus ${isCategory ? "kategori" : "tag"} *"${item.name}"*?${countNote}`,
-          { parse_mode: "Markdown", reply_markup: manageConfirmDeleteKeyboard(item.name) },
+          `Hapus ${isCategory ? "kategori" : "tag"} <b>"${esc(item.name)}"</b>?${countNote}`,
+          { parse_mode: "HTML", reply_markup: manageConfirmDeleteKeyboard(item.name) },
         );
       }
     }
@@ -1093,7 +1212,7 @@ async function handleManageRenameInput(
 }
 
 async function handleFavoriteToggle(chatId: number, data: string) {
-  const state = postSaveStates.get(chatId);
+  const state = await getPostSaveState(chatId);
   if (!state) return;
 
   const fileId = data.slice(CB.FAV_PREFIX.length);
@@ -1102,6 +1221,7 @@ async function handleFavoriteToggle(chatId: number, data: string) {
 
   entry.isFavorite = !entry.isFavorite;
   await toggleFavorite(fileId, entry.isFavorite);
+  await setPostSaveState(chatId, state);
   await editMessageText(chatId, state.messageId, "⭐ Tandai sebagai favorit:", {
     reply_markup: favoriteKeyboard(state.files),
   });
@@ -1111,7 +1231,7 @@ async function handleFavoriteToggle(chatId: number, data: string) {
 
 async function startBrowseFlow(chatId: number, userId: number, threadId: number | null) {
   const tOpts = threadId ? { message_thread_id: threadId } : {};
-  const dbUserId = getDbUserId(chatId, userId, threadId !== null);
+  const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
   const categories = await listCategories(dbUserId);
 
   if (categories.length === 0) {
@@ -1158,7 +1278,7 @@ async function handleBrowseQuerySkip(chatId: number, cbThreadId: number | null =
 
 async function startSearchFlow(chatId: number, userId: number, threadId: number | null) {
   const tOpts = threadId ? { message_thread_id: threadId } : {};
-  const dbUserId = getDbUserId(chatId, userId, threadId !== null);
+  const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
   await setBrowseSession(chatId, {
     step: BrowseStep.AwaitingQuery,
     source: "search",
@@ -1246,7 +1366,7 @@ async function handleBrowseTagStep(chatId: number, data: string, cbThreadId: num
   const userTags = await listTags(session.userId);
   const header = session.categoryName ? `📁 ${session.categoryName}\n\n` : "";
   const text = `${header}🏷 Filter tag (opsional):`;
-  const keyboard = browseTagsKeyboard(userTags, session.tagIds);
+  const keyboard = browseTagsKeyboard(userTags, session.tagIds, pageContaining(userTags, tagId));
   if (session.filterMessageId) {
     await editMessageText(chatId, session.filterMessageId, text, { reply_markup: keyboard });
   } else {
@@ -1331,16 +1451,17 @@ async function displayBrowseResults(
 
   const first = results[0]!;
   const caption = buildBrowseCaption(first, session.categoryName, 0, results.length);
-  const navOpts = session.source === "setfavorite"
-    ? {
-        mode: "setfavorite" as const,
-        isFavorite: first.isFavorite,
-      }
-    : {
-        mode: "search" as const,
-        isSelected: false,
-        selectedCount: 0,
-      };
+  const navOpts =
+    session.source === "setfavorite"
+      ? {
+          mode: "setfavorite" as const,
+          isFavorite: first.isFavorite,
+        }
+      : {
+          mode: "search" as const,
+          isSelected: false,
+          selectedCount: 0,
+        };
   const keyboard = browseNavKeyboard(0, results.length, navOpts);
   const msg = await sendFileMessage(chatId, first.fileType, first.fileId, caption, {
     reply_markup: keyboard,
@@ -1352,7 +1473,7 @@ async function displayBrowseResults(
 
 async function startRecentFlow(chatId: number, userId: number, threadId: number | null) {
   const tOpts = threadId ? { message_thread_id: threadId } : {};
-  const dbUserId = getDbUserId(chatId, userId, threadId !== null);
+  const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
   const rows = await getRecentFiles(dbUserId, 20);
 
   if (rows.length === 0) {
@@ -1473,16 +1594,17 @@ async function handleBrowseNav(chatId: number, data: string, cbThreadId: number 
 
   const file = session.results[newIndex]!;
   const caption = buildBrowseCaption(file, session.categoryName, newIndex, session.results.length);
-  const navOpts = session.source === "setfavorite"
-    ? {
-        mode: "setfavorite" as const,
-        isFavorite: file.isFavorite,
-      }
-    : {
-        mode: "search" as const,
-        isSelected: session.selectedIds.includes(file.id),
-        selectedCount: session.selectedIds.length,
-      };
+  const navOpts =
+    session.source === "setfavorite"
+      ? {
+          mode: "setfavorite" as const,
+          isFavorite: file.isFavorite,
+        }
+      : {
+          mode: "search" as const,
+          isSelected: session.selectedIds.includes(file.id),
+          selectedCount: session.selectedIds.length,
+        };
   await editMessageMedia(
     chatId,
     session.browseMessageId,
@@ -1491,8 +1613,6 @@ async function handleBrowseNav(chatId: number, data: string, cbThreadId: number 
     caption,
     browseNavKeyboard(newIndex, session.results.length, navOpts),
   );
-
-  void tOpts;
 }
 
 function buildBrowseCaption(
@@ -1513,21 +1633,21 @@ function buildBrowseCaption(
 
 async function showSummary(chatId: number, session: UploadSession) {
   const tOpts = session.threadId ? { message_thread_id: session.threadId } : {};
-  const fileList = session.files.map((f, i) => `${i + 1}. ${f.fileName}`).join("\n");
+  const fileList = session.files.map((f, i) => `${i + 1}. ${esc(f.fileName)}`).join("\n");
   const text = [
-    `📋 *Ringkasan Upload*`,
+    `📋 <b>Ringkasan Upload</b>`,
     ``,
-    `*File (${session.files.length}):*`,
+    `<b>File (${session.files.length}):</b>`,
     fileList,
     ``,
-    `📁 Kategori: ${session.categoryName ?? "-"}`,
+    `📁 Kategori: ${esc(session.categoryName ?? "-")}`,
     `🏷 Tags: ${session.tagIds.length} dipilih`,
     `📅 Event date: ${session.eventDate ?? "-"}`,
     ``,
     `Simpan sekarang?`,
   ].join("\n");
   const msg = await sendMessage(chatId, text, {
-    parse_mode: "Markdown",
+    parse_mode: "HTML",
     reply_markup: confirmKeyboard(),
     ...tOpts,
   });

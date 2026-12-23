@@ -1,21 +1,24 @@
+import { randomInt } from "node:crypto";
 import { redis } from "../../lib/redis";
 
 const LOGIN_CODE_TTL = 5 * 60; // 5 minutes
 const LOGIN_COOLDOWN = 30; // seconds between new codes, per user
 const REFRESH_TTL = 30 * 24 * 60 * 60; // 30 days
 const LOGIN_ATTEMPT_WINDOW = 60; // seconds
-const LOGIN_ATTEMPT_MAX = 10; // attempts allowed per window
+const LOGIN_ATTEMPT_MAX = 10; // attempts allowed per client IP per window
+const LOGIN_ATTEMPT_GLOBAL_MAX = 100; // ceiling across all clients per window
 
 const K = {
   loginCode: (code: string) => `auth:login_code:${code}`,
   loginCodeByUser: (userId: number) => `auth:login_code_by_user:${userId}`,
   loginCooldown: (userId: number) => `auth:login_cooldown:${userId}`,
-  loginAttempts: (bucket: number) => `auth:login_attempts:${bucket}`,
+  loginAttempts: (scope: string, bucket: number) => `auth:login_attempts:${scope}:${bucket}`,
   refreshJti: (jti: string) => `auth:refresh:${jti}`,
 };
 
+// CSPRNG: Math.random() output is predictable enough to narrow down a 6-digit login code.
 function genCode(): string {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  return String(randomInt(100000, 1000000));
 }
 
 export type CreateLoginCodeResult = { code: string } | { cooldownSeconds: number };
@@ -46,21 +49,23 @@ export async function createLoginCode(userId: number): Promise<CreateLoginCodeRe
 
 // Fixed-window rate limit on POST /auth/login attempts, independent of the per-user cooldown
 // above — this guards against brute-forcing the 6-digit code itself via direct HTTP requests.
-// Global (not per-IP): the system is single-tenant, so a flood of guesses from any source matters.
-export async function registerLoginAttempt(): Promise<boolean> {
+// Per client IP, so one noisy client can't lock everyone else out, plus a higher global ceiling
+// that still bounds total guesses if an attacker rotates IPs / spoofs forwarding headers.
+export async function registerLoginAttempt(clientIp = "unknown"): Promise<boolean> {
   const bucket = Math.floor(Date.now() / 1000 / LOGIN_ATTEMPT_WINDOW);
-  const key = K.loginAttempts(bucket);
-  const count = await redis.incr(key);
-  if (count === 1) await redis.expire(key, LOGIN_ATTEMPT_WINDOW);
-  return count <= LOGIN_ATTEMPT_MAX;
+  const ipKey = K.loginAttempts(`ip:${clientIp}`, bucket);
+  const globalKey = K.loginAttempts("global", bucket);
+  const [ipCount, globalCount] = await Promise.all([redis.incr(ipKey), redis.incr(globalKey)]);
+  if (ipCount === 1) await redis.expire(ipKey, LOGIN_ATTEMPT_WINDOW);
+  if (globalCount === 1) await redis.expire(globalKey, LOGIN_ATTEMPT_WINDOW);
+  return ipCount <= LOGIN_ATTEMPT_MAX && globalCount <= LOGIN_ATTEMPT_GLOBAL_MAX;
 }
 
-// Reads + deletes atomically-enough for single-user traffic: code is single-use.
+// GETDEL is atomic, so two concurrent requests can never redeem the same single-use code.
 export async function consumeLoginCode(code: string): Promise<number | null> {
-  const key = K.loginCode(code);
-  const userId = await redis.get(key);
+  const userId = await redis.getdel(K.loginCode(code));
   if (!userId) return null;
-  await redis.del(key, K.loginCodeByUser(Number(userId)));
+  await redis.del(K.loginCodeByUser(Number(userId)));
   return Number(userId);
 }
 
@@ -70,12 +75,10 @@ export async function trackRefreshJti(jti: string, userId: number): Promise<void
 }
 
 // Consumes (deletes) a refresh jti — used for rotation: a refresh token is single-use.
+// GETDEL is atomic, so a token raced by two requests is honoured exactly once.
 export async function consumeRefreshJti(jti: string): Promise<number | null> {
-  const key = K.refreshJti(jti);
-  const userId = await redis.get(key);
-  if (!userId) return null;
-  await redis.del(key);
-  return Number(userId);
+  const userId = await redis.getdel(K.refreshJti(jti));
+  return userId ? Number(userId) : null;
 }
 
 export async function revokeRefreshJti(jti: string): Promise<void> {

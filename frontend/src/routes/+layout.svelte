@@ -8,7 +8,7 @@
 	import { page } from '$app/state';
 	import AppSidebar from '$lib/components/app/app-sidebar.svelte';
 	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
-	import { Separator } from '$lib/components/ui/separator/index.js';
+	import MobileTopBar from '$lib/components/app/mobile-top-bar.svelte';
 	import { auth, AUTH_STORAGE_KEYS } from '$lib/api/auth.svelte';
 
 	let { children }: LayoutProps = $props();
@@ -53,14 +53,11 @@
 {:else if isLoginPage}
 	{@render children()}
 {:else}
-	<Sidebar.Provider style="--sidebar-width: 18rem">
+	<Sidebar.Provider style="--sidebar-width: 15rem">
 		<AppSidebar />
-		<Sidebar.Inset>
-			<header class="flex h-14 shrink-0 items-center gap-2 border-b px-4">
-				<Sidebar.Trigger class="-ml-1" />
-				<Separator orientation="vertical" class="mr-2 h-4 data-vertical:self-center" />
-			</header>
-			<div class="flex flex-1 flex-col gap-4 p-4 md:p-6">
+		<Sidebar.Inset class="min-w-0 bg-background">
+			<MobileTopBar />
+			<div class="flex flex-1 flex-col gap-6 p-4 pb-24 sm:p-6 lg:p-8">
 				{@render children()}
 			</div>
 		</Sidebar.Inset>

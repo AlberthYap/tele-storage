@@ -12,7 +12,10 @@ export type PacedResult<T, R> = {
 export async function runPaced<T, R>(
   items: T[],
   worker: (item: T, index: number) => Promise<R>,
-  opts: { delayMs?: number; onProgress?: (done: number, total: number) => void | Promise<void> } = {},
+  opts: {
+    delayMs?: number;
+    onProgress?: (done: number, total: number) => void | Promise<void>;
+  } = {},
 ): Promise<PacedResult<T, R>> {
   const delayMs = opts.delayMs ?? 200;
   const succeeded: { item: T; result: R }[] = [];

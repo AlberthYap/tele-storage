@@ -263,6 +263,21 @@ describe("favorites pagination", () => {
     expect(page1.items).toHaveLength(2);
     expect(page2.items).toHaveLength(1);
   });
+
+  test("GET /files?favorite=true combines with search and returns only favorites", async () => {
+    const favId = await insertFile(fileArgs({ fileName: "favfilter-yes.jpg" }));
+    await insertFile(fileArgs({ fileName: "favfilter-no.jpg" }));
+    await db.update(files).set({ isFavorite: true }).where(eq(files.id, favId!));
+
+    const res = await authedReq("GET", "/files?q=favfilter&favorite=true", accessToken);
+    const body = (await res.json()) as { items: { fileName: string }[] };
+    expect(body.items.map((i) => i.fileName)).toEqual(["favfilter-yes.jpg"]);
+
+    const all = (await (
+      await authedReq("GET", "/files?q=favfilter&favorite=false", accessToken)
+    ).json()) as { items: unknown[] };
+    expect(all.items).toHaveLength(2);
+  });
 });
 
 describe("thumbnail", () => {

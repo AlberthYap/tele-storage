@@ -166,6 +166,7 @@ export async function insertFile(args: {
   fileId: string;
   fileUniqueId: string;
   thumbFileId?: string | null;
+  preview?: string | null;
   storageChatId: string;
   storageMessageId: number;
   originalChatId: string;
@@ -212,11 +213,13 @@ export async function searchFiles(args: {
   uploadDateFrom?: string;
   uploadDateTo?: string;
   fileType?: string;
+  favorite?: boolean;
   limit: number;
   offset: number;
 }): Promise<FileRow[]> {
   const conditions = [eq(files.userId, args.userId)];
 
+  if (args.favorite) conditions.push(eq(files.isFavorite, true));
   if (args.categoryId) conditions.push(eq(files.categoryId, args.categoryId));
   if (args.fileType) conditions.push(eq(files.fileType, args.fileType));
   if (args.eventDateFrom) conditions.push(gte(files.eventDate, args.eventDateFrom));

@@ -194,14 +194,12 @@ describe("bot — callback buttons", () => {
   });
 
   test("long category lists are paged, and the page button edits the tapped message", async () => {
-    await db
-      .insert(categories)
-      .values(
-        Array.from({ length: 10 }, (_, i) => ({
-          userId: PRIVATE_CHAT,
-          name: `Cat ${String(i).padStart(2, "0")}`,
-        })),
-      );
+    await db.insert(categories).values(
+      Array.from({ length: 10 }, (_, i) => ({
+        userId: PRIVATE_CHAT,
+        name: `Cat ${String(i).padStart(2, "0")}`,
+      })),
+    );
     await handleFile(PRIVATE_CHAT, PRIVATE_CHAT, documentMsg("c.pdf"), false);
 
     const first = tgCalls.find((c) => c.method === "sendMessage")!;

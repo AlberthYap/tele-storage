@@ -6,6 +6,7 @@ export type PendingFile = {
   fileId: string;
   fileUniqueId: string;
   thumbFileId?: string; // photos only: a small size for dashboard previews
+  previewFileId?: string; // photos only: the tiniest size, source for the ThumbHash placeholder
   fileName: string;
   fileType: string;
   mimeType: string | null;

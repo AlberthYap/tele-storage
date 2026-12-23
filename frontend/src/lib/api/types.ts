@@ -9,6 +9,8 @@ export type FileInfo = {
 	eventDate: string | null;
 	isFavorite: boolean;
 	createdAt: string;
+	/** ThumbHash (base64, ~25 bytes) for a blur-up placeholder; null for older files. */
+	preview: string | null;
 };
 
 export type FileDetail = FileInfo & {

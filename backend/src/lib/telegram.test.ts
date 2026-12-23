@@ -71,7 +71,9 @@ describe("lib/telegram call() retry/backoff", () => {
     let attempts = 0;
     globalThis.fetch = (async () => {
       attempts++;
-      return new Response(JSON.stringify({ ok: false, description: "bad request" }), { status: 400 });
+      return new Response(JSON.stringify({ ok: false, description: "bad request" }), {
+        status: 400,
+      });
     }) as unknown as typeof fetch;
 
     const { sendMessage } = await import("./telegram");

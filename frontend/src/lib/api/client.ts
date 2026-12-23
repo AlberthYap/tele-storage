@@ -91,11 +91,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 	return res.json() as Promise<T>;
 }
 
-/** Fetches an authenticated binary resource and returns an object URL. Caller must revoke it. */
-export async function fetchBlobUrl(path: string): Promise<string> {
+/** Fetches an authenticated binary resource (e.g. a thumbnail) as a Blob. */
+export async function fetchBlob(path: string): Promise<Blob> {
 	const res = await fetchWithAuth(path);
-	const blob = await res.blob();
-	return URL.createObjectURL(blob);
+	return res.blob();
 }
 
 export const api = {

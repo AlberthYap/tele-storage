@@ -75,6 +75,7 @@ export const filesRoute = new Elysia()
         categoryId: query.categoryId,
         tagIds,
         fileType: query.fileType,
+        favorite: query.favorite === "true",
         eventDateFrom: query.eventDateFrom,
         eventDateTo: query.eventDateTo,
         uploadDateFrom: query.uploadDateFrom,
@@ -89,6 +90,7 @@ export const filesRoute = new Elysia()
         categoryId: t.Optional(t.String({ format: "uuid" })),
         tagIds: t.Optional(uuidList), // comma-separated UUIDs
         fileType: t.Optional(t.String()),
+        favorite: t.Optional(t.Union([t.Literal("true"), t.Literal("false")])),
         eventDateFrom: isoDate,
         eventDateTo: isoDate,
         uploadDateFrom: isoDateTime,

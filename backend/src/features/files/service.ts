@@ -50,6 +50,7 @@ export async function ingestFile(args: {
   fileId: string;
   fileUniqueId: string;
   thumbFileId?: string | null;
+  preview?: string | null;
   storageChatId: string;
   storageMessageId: number;
   originalChatId: string;
@@ -76,6 +77,7 @@ export async function listFiles(args: {
   uploadDateFrom?: string;
   uploadDateTo?: string;
   fileType?: string;
+  favorite?: boolean;
   limit: number;
   offset: number;
 }): Promise<{ items: FileInfo[] }> {
@@ -391,5 +393,6 @@ function toFileInfo(row: Awaited<ReturnType<typeof getFileById>> & {}): FileInfo
     eventDate: row!.eventDate,
     isFavorite: row!.isFavorite,
     createdAt: row!.createdAt,
+    preview: row!.preview,
   };
 }

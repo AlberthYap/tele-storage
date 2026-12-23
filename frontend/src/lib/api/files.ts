@@ -6,6 +6,7 @@ export type SearchParams = {
 	categoryId?: string;
 	tagIds?: string[];
 	fileType?: string;
+	favorite?: boolean;
 	limit?: number;
 	offset?: number;
 };
@@ -16,6 +17,7 @@ export function searchFiles(params: SearchParams): Promise<{ items: FileInfo[] }
 	if (params.categoryId) qs.set('categoryId', params.categoryId);
 	if (params.tagIds?.length) qs.set('tagIds', params.tagIds.join(','));
 	if (params.fileType) qs.set('fileType', params.fileType);
+	if (params.favorite) qs.set('favorite', 'true');
 	qs.set('limit', String(params.limit ?? 20));
 	qs.set('offset', String(params.offset ?? 0));
 	return api.get(`/files?${qs.toString()}`);

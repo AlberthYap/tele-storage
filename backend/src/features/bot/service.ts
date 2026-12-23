@@ -67,6 +67,7 @@ import {
   deleteMessage,
   answerCallbackQuery,
 } from "../../lib/telegram";
+import { fetchThumbHash } from "../../lib/preview";
 import { redis } from "../../lib/redis";
 import { runPaced } from "../../lib/paced";
 import { logger } from "../../lib/logger";
@@ -153,11 +154,14 @@ function parseFile(msg: Record<string, unknown>, chatId: number): PendingFile | 
     // (~320px) is plenty for the dashboard grid and much cheaper to proxy than the original.
     const best = sizes[sizes.length - 1]!;
     const thumb = sizes[Math.min(1, sizes.length - 1)]!;
+    // Smallest size (~90px) is the ThumbHash source; skipped when Telegram sent only one size.
+    const tiny = sizes.length > 1 ? sizes[0] : undefined;
     return {
       ...base,
       fileId: best.file_id,
       fileUniqueId: best.file_unique_id,
       thumbFileId: thumb.file_id,
+      previewFileId: tiny?.file_id,
       fileName: `photo-${Date.now()}.jpg`,
       fileType: "photo",
       mimeType: "image/jpeg",
@@ -928,6 +932,11 @@ async function saveAll(chatId: number, session: UploadSession) {
       // If the file was sent directly to the storage group, reuse the original message reference.
       // Otherwise copy it over so the DB always points to a stable message in the storage group.
       const alreadyInStorage = Number(file.originalChatId) === storageChatId;
+      // Start the (best-effort, never-rejecting) preview download now so it overlaps copyMessage
+      // instead of adding its latency to every file in the batch.
+      const previewPromise = file.previewFileId
+        ? fetchThumbHash(file.previewFileId)
+        : Promise.resolve(null);
       let refChatId = file.originalChatId;
       let refMessageId = file.originalMessageId;
 
@@ -942,6 +951,8 @@ async function saveAll(chatId: number, session: UploadSession) {
         refMessageId = copied.message_id;
       }
 
+      const preview = await previewPromise;
+
       const id = await ingestFile({
         userId: session.userId,
         fileName: file.fileName,
@@ -951,6 +962,7 @@ async function saveAll(chatId: number, session: UploadSession) {
         fileId: file.fileId,
         fileUniqueId: file.fileUniqueId,
         thumbFileId: file.thumbFileId ?? null,
+        preview,
         storageChatId: refChatId,
         storageMessageId: refMessageId,
         originalChatId: file.originalChatId,

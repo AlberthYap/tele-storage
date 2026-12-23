@@ -1,13 +1,15 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import FileIcon from '@lucide/svelte/icons/file';
 	import ImageIcon from '@lucide/svelte/icons/image';
 	import VideoIcon from '@lucide/svelte/icons/video';
 	import MusicIcon from '@lucide/svelte/icons/music';
 	import StarIcon from '@lucide/svelte/icons/star';
 	import SendIcon from '@lucide/svelte/icons/send';
+	import { resolve } from '$app/paths';
 	import { fmtSize } from '$lib/api/files';
 	import { loadThumbnail, peekThumbnail } from '$lib/thumbnail-cache';
-	import { thumbHashToDataURL } from 'thumbhash';
+	import { previewDataUrl } from '$lib/preview';
 	import { accentFor } from '$lib/colors';
 	import type { FileInfo } from '$lib/api/types';
 
@@ -43,15 +45,7 @@
 		})}`
 	);
 
-	// Blurred placeholder redrawn locally from the ~25-byte ThumbHash: no request, paints instantly.
-	const previewUrl = $derived.by(() => {
-		if (!file.preview) return null;
-		try {
-			return thumbHashToDataURL(Uint8Array.from(atob(file.preview), (c) => c.charCodeAt(0)));
-		} catch {
-			return null; // malformed hash: fall back to the plain placeholder
-		}
-	});
+	const previewUrl = $derived(previewDataUrl(file.preview));
 
 	let thumbnailUrl = $state<string | null>(null);
 	let thumbnailLoading = $state(false);
@@ -61,7 +55,8 @@
 	// Depend on primitives, not the `file` object: toggling favorite replaces the
 	// object and would otherwise refetch the thumbnail.
 	const fileId = $derived(file.id);
-	const isPhoto = $derived(file.fileType === 'photo');
+	// Older photos have no small size on the server; they show the icon and never request one.
+	const isPhoto = $derived(file.fileType === 'photo' && file.hasThumbnail);
 
 	// Lazy loading: thumbnails are fetched with an auth header (not a plain <img src>), so native
 	// loading="lazy" can't defer them. Start the fetch only once the card nears the viewport.
@@ -106,7 +101,8 @@
 		thumbnailLoading = true;
 		imageReady = false;
 		let cancelled = false;
-		loadThumbnail(fileId)
+		// untrack: the fetch reads auth.accessToken; a token refresh must not restart every card.
+		untrack(() => loadThumbnail(fileId))
 			.then((url) => {
 				if (cancelled) return;
 				thumbnailUrl = url; // mounts the <img> at opacity 0 ...
@@ -139,8 +135,10 @@
 	}
 </script>
 
+<!-- The title link's ::after covers the card so the whole card opens the detail page, while the
+     favorite / resend buttons sit above it (z-10) instead of being nested inside the <a>. -->
 <article
-	class="group flex h-full animate-in flex-col overflow-hidden rounded-lg border bg-card transition-colors duration-150 ease-out fade-in hover:border-border-strong motion-reduce:animate-none"
+	class="group relative flex h-full animate-in flex-col overflow-hidden rounded-lg border bg-card transition-colors duration-150 ease-out fade-in hover:border-border-strong motion-reduce:animate-none"
 >
 	<div bind:this={mediaEl} class="relative aspect-[4/3] w-full overflow-hidden bg-secondary">
 		{#if isPhoto}
@@ -193,7 +191,12 @@
 	<div class="flex flex-1 flex-col justify-between gap-2 p-4">
 		<header class="flex min-w-0 flex-col gap-1">
 			<h2 class="truncate font-sans text-base font-semibold" title={file.fileName}>
-				{file.fileName}
+				<a
+					href={resolve('/files/[id]', { id: file.id })}
+					class="after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-ring"
+				>
+					{file.fileName}
+				</a>
 			</h2>
 			<p class="font-mono text-xs text-muted-foreground tabular-nums">{meta}</p>
 		</header>
@@ -211,7 +214,7 @@
 			{:else}
 				<span></span>
 			{/if}
-			<div class="flex shrink-0 items-center gap-1">
+			<div class="relative z-10 flex shrink-0 items-center gap-1">
 				<button
 					type="button"
 					class={[

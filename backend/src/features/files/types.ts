@@ -10,6 +10,7 @@ export type FileInfo = {
   isFavorite: boolean;
   createdAt: Date;
   preview: string | null; // ThumbHash (base64) for a blur-up placeholder; null if unavailable
+  hasThumbnail: boolean; // GET /files/:id/thumbnail will serve an image (lets clients skip a 404)
 };
 
 export type FileDetail = FileInfo & {

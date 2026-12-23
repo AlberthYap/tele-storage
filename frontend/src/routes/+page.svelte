@@ -1,9 +1,11 @@
 <script lang="ts">
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import { onMount, onDestroy } from 'svelte';
+	import { page } from '$app/state';
 	import * as Select from '$lib/components/ui/select/index.js';
 	import FileGrid from '$lib/components/app/file-grid.svelte';
 	import FileGridSkeleton from '$lib/components/app/file-grid-skeleton.svelte';
+	import LoadMore from '$lib/components/app/load-more.svelte';
 	import PageHeader from '$lib/components/app/page-header.svelte';
 	import StatusMessage from '$lib/components/app/status-message.svelte';
 	import { searchFiles, getCategories, getTags } from '$lib/api/files';
@@ -17,7 +19,6 @@
 	let tagId = $state<string>('');
 	let quickFilter = $state<'all' | 'favorites'>('all');
 	let searchInput = $state<HTMLInputElement | null>(null);
-	let loading = $state(true);
 	// In the Favorites view an unfavorited file no longer matches the filter.
 	const list = new FileList({ removeOnUnfavorite: () => quickFilter === 'favorites' });
 	let searchTimer: ReturnType<typeof setTimeout>;
@@ -25,26 +26,19 @@
 
 	const categoryName = $derived((id: string | null) => categories.find((c) => c.id === id)?.name);
 
-	// Each load gets a sequence number; only the latest response may update state,
-	// so a slow earlier search can't overwrite results of a newer one.
-	let loadSeq = 0;
-
-	async function load() {
-		const seq = ++loadSeq;
-		list.error = null;
-		try {
-			const data = await searchFiles({
-				q: q || undefined,
-				categoryId: categoryId || undefined,
-				tagIds: tagId ? [tagId] : undefined,
-				favorite: quickFilter === 'favorites' || undefined
-			});
-			if (seq === loadSeq) list.items = data.items;
-		} catch {
-			if (seq === loadSeq) list.error = 'Gagal memuat data. Coba lagi.';
-		} finally {
-			if (seq === loadSeq) loading = false;
-		}
+	// FileList.reset() ignores responses for an older query, so a slow earlier search can't
+	// overwrite the results of a newer one.
+	function load() {
+		const filter = {
+			q: q || undefined,
+			categoryId: categoryId || undefined,
+			tagIds: tagId ? [tagId] : undefined,
+			favorite: quickFilter === 'favorites' || undefined
+		};
+		return list.reset(
+			(offset, limit) => searchFiles({ ...filter, offset, limit }),
+			'Gagal memuat data. Coba lagi.'
+		);
 	}
 
 	function onInput() {
@@ -74,7 +68,8 @@
 	}
 
 	onMount(async () => {
-		loading = true;
+		// A tag chip elsewhere (e.g. the file detail page) links here as /?tag=<id>.
+		tagId = page.url.searchParams.get('tag') ?? '';
 		// Load filters and files independently: a failing /tags must not hide the file list.
 		const [c, t] = await Promise.allSettled([getCategories(), getTags()]);
 		if (c.status === 'fulfilled') categories = c.value;
@@ -114,7 +109,7 @@
 	</div>
 
 	<section class="flex flex-col gap-4">
-		<PageHeader title="Search Files" count={loading ? undefined : list.items.length}>
+		<PageHeader title="Search Files" count={list.loading ? undefined : (list.total ?? undefined)}>
 			{#snippet actions()}
 				<Select.Root type="single" bind:value={categoryId} onValueChange={onFilterChange}>
 					<Select.Trigger class="h-9 min-w-[150px] rounded-md bg-card" aria-label="Filter kategori">
@@ -166,7 +161,7 @@
 	<StatusMessage error={list.error} notice={list.notice} />
 
 	<section aria-label="Daftar file">
-		{#if loading}
+		{#if list.loading}
 			<FileGridSkeleton />
 		{:else if list.items.length === 0}
 			<p class="py-12 text-center text-sm text-muted-foreground">
@@ -177,7 +172,10 @@
 						: 'Belum ada file. Kirim file ke bot Telegram dulu.'}
 			</p>
 		{:else}
-			<FileGrid {list} {categoryName} />
+			<div class="flex flex-col gap-4">
+				<FileGrid {list} {categoryName} />
+				<LoadMore {list} />
+			</div>
 		{/if}
 	</section>
 </div>

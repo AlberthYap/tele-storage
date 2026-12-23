@@ -1,6 +1,16 @@
-import { describe, test, expect, beforeAll, afterAll, afterEach, beforeEach } from "bun:test";
+import {
+  describe,
+  test,
+  expect,
+  beforeAll,
+  afterAll,
+  afterEach,
+  beforeEach,
+  spyOn,
+} from "bun:test";
 import { eq } from "drizzle-orm";
 import { app } from "../../app";
+import { redis } from "../../lib/redis";
 import { db } from "../../shared/db";
 import { files, categories, tags } from "./schema";
 import { insertFile } from "./queries";
@@ -352,8 +362,13 @@ describe("favorites pagination", () => {
 
 describe("thumbnail", () => {
   const originalFetch = globalThis.fetch;
-  afterEach(() => {
+  // downloadFile caches Telegram file paths in Redis; start every test from a cold cache.
+  beforeEach(async () => {
+    await redis.del("tg:file_path:small-fid");
+  });
+  afterEach(async () => {
     globalThis.fetch = originalFetch;
+    await redis.del("tg:file_path:small-fid");
   });
 
   test("serves the small preview size, not the full-resolution photo", async () => {
@@ -370,6 +385,104 @@ describe("thumbnail", () => {
     const res = await authedReq("GET", `/files/${id}/thumbnail`, accessToken);
     expect(res.status).toBe(200);
     expect(requested).toEqual(["small-fid"]);
+  });
+
+  test("a repeat thumbnail reuses the cached file path: one Telegram request, not two", async () => {
+    const id = await insertFile(fileArgs({ thumbFileId: "small-fid" }));
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string | URL) => {
+      const u = String(url);
+      calls.push(u.includes("/getFile") ? "getFile" : "download");
+      if (u.includes("/getFile")) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/x.jpg" } }));
+      }
+      return new Response("img", { headers: { "content-type": "image/jpeg" } });
+    }) as unknown as typeof fetch;
+
+    await (await authedReq("GET", `/files/${id}/thumbnail`, accessToken)).text();
+    await (await authedReq("GET", `/files/${id}/thumbnail`, accessToken)).text();
+    expect(calls).toEqual(["getFile", "download", "download"]);
+  });
+
+  test("a hanging Redis only delays a thumbnail briefly, then falls back to getFile", async () => {
+    const id = await insertFile(fileArgs({ thumbFileId: "small-fid" }));
+    const never = () => new Promise<never>(() => {});
+    const getSpy = spyOn(redis, "get").mockImplementation(never as never);
+    const setSpy = spyOn(redis, "set").mockImplementation(never as never);
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string | URL) => {
+      const u = String(url);
+      calls.push(u.includes("/getFile") ? "getFile" : "download");
+      if (u.includes("/getFile")) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/x.jpg" } }));
+      }
+      return new Response("img", { headers: { "content-type": "image/jpeg" } });
+    }) as unknown as typeof fetch;
+
+    try {
+      const started = Date.now();
+      const res = await authedReq("GET", `/files/${id}/thumbnail`, accessToken);
+      expect(res.status).toBe(200);
+      expect(calls).toEqual(["getFile", "download"]);
+      expect(Date.now() - started).toBeLessThan(1500);
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    }
+  });
+
+  test("an expired cached path is dropped and resolved again", async () => {
+    const id = await insertFile(fileArgs({ thumbFileId: "small-fid" }));
+    await redis.set("tg:file_path:small-fid", "photos/old.jpg", "EX", 60);
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("/getFile")) {
+        calls.push("getFile");
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/new.jpg" } }));
+      }
+      calls.push(u.endsWith("old.jpg") ? "download old" : "download new");
+      return u.endsWith("old.jpg")
+        ? new Response("gone", { status: 404 })
+        : new Response("img", { headers: { "content-type": "image/jpeg" } });
+    }) as unknown as typeof fetch;
+
+    const res = await authedReq("GET", `/files/${id}/thumbnail`, accessToken);
+    expect(res.status).toBe(200);
+    expect(calls).toEqual(["download old", "getFile", "download new"]);
+    expect(await redis.get("tg:file_path:small-fid")).toBe("photos/new.jpg");
+  });
+});
+
+describe("thumbnail without a small size", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("older photos get no thumbnail instead of the full-size file, and the list says so", async () => {
+    const id = await insertFile(fileArgs({ thumbFileId: undefined }));
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+
+    const res = await authedReq("GET", `/files/${id}/thumbnail`, accessToken);
+    expect(res.status).toBe(404);
+    expect(called).toBe(false);
+
+    globalThis.fetch = originalFetch;
+    const list = await authedReq("GET", "/files", accessToken);
+    const body = (await list.json()) as { items: { id: string; hasThumbnail: boolean }[] };
+    expect(body.items.find((i) => i.id === id)?.hasThumbnail).toBe(false);
+  });
+
+  test("photos with a small size are flagged as having a thumbnail", async () => {
+    const id = await insertFile(fileArgs({ thumbFileId: "small-fid" }));
+    const list = await authedReq("GET", "/files", accessToken);
+    const body = (await list.json()) as { items: { id: string; hasThumbnail: boolean }[] };
+    expect(body.items.find((i) => i.id === id)?.hasThumbnail).toBe(true);
   });
 });
 
@@ -412,5 +525,33 @@ describe("search", () => {
     );
     const body = (await res.json()) as { items: { fileName: string }[] };
     expect(body.items.map((i) => i.fileName)).toEqual(["laporan_final.pdf"]);
+  });
+});
+
+describe("file list paging", () => {
+  test("pages share one order and the first page reports the total, even for identical timestamps", async () => {
+    const at = new Date("2026-01-01T00:00:00Z");
+    for (let i = 0; i < 5; i++) {
+      const id = await insertFile(fileArgs({ fileName: `page-${i}.jpg` }));
+      await db.update(files).set({ createdAt: at }).where(eq(files.id, id!));
+    }
+    const seen: string[] = [];
+    for (const offset of [0, 2, 4]) {
+      const res = await authedReq("GET", `/files?limit=2&offset=${offset}`, accessToken);
+      const body = (await res.json()) as { items: { id: string }[]; total?: number };
+      // Only the first page pays for the COUNT query.
+      expect(body.total).toBe(offset === 0 ? 5 : undefined);
+      seen.push(...body.items.map((i) => i.id));
+    }
+    expect(seen).toHaveLength(5);
+    expect(new Set(seen).size).toBe(5);
+  });
+
+  test("total follows the filters", async () => {
+    await insertFile(fileArgs({ fileName: "a.pdf", fileType: "document" }));
+    await insertFile(fileArgs({ fileName: "b.jpg" }));
+    const res = await authedReq("GET", "/files?fileType=document&limit=1", accessToken);
+    const body = (await res.json()) as { items: unknown[]; total: number };
+    expect(body.total).toBe(1);
   });
 });

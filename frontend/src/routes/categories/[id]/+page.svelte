@@ -1,21 +1,20 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left';
 	import FileGrid from '$lib/components/app/file-grid.svelte';
 	import FileGridSkeleton from '$lib/components/app/file-grid-skeleton.svelte';
+	import LoadMore from '$lib/components/app/load-more.svelte';
 	import PageHeader from '$lib/components/app/page-header.svelte';
 	import StatusMessage from '$lib/components/app/status-message.svelte';
 	import { getCategories, searchFiles } from '$lib/api/files';
 	import { FileList } from '$lib/file-list.svelte';
 	import type { CategoryInfo } from '$lib/api/types';
 
-	const LIMIT = 100; // API page cap
-
 	const list = new FileList();
 	let category = $state<CategoryInfo | null>(null);
 	let notFound = $state(false);
-	let loading = $state(true);
 
 	const id = $derived(page.params.id ?? '');
 
@@ -23,24 +22,23 @@
 	$effect(() => {
 		const current = id;
 		let cancelled = false;
-		loading = true;
 		notFound = false;
-		list.error = null;
-		list.items = [];
-		void (async () => {
-			const [cats, files] = await Promise.allSettled([
-				getCategories(),
-				searchFiles({ categoryId: current, limit: LIMIT })
-			]);
-			if (cancelled) return;
-			if (cats.status === 'fulfilled') {
+		// untrack: the requests read auth.accessToken synchronously; tracking it would refetch the
+		// page whenever the token refreshes (and on logout).
+		untrack(() => {
+			void (async () => {
+				const [cats] = await Promise.allSettled([
+					getCategories(),
+					list.reset(
+						(offset, limit) => searchFiles({ categoryId: current, offset, limit }),
+						'Gagal memuat file kategori ini. Coba lagi.'
+					)
+				]);
+				if (cancelled || cats.status !== 'fulfilled') return;
 				category = cats.value.find((c) => c.id === current) ?? null;
 				notFound = !category;
-			}
-			if (files.status === 'fulfilled') list.items = files.value.items;
-			else if (!notFound) list.error = 'Gagal memuat file kategori ini. Coba lagi.';
-			loading = false;
-		})();
+			})();
+		});
 		return () => {
 			cancelled = true;
 		};
@@ -62,20 +60,18 @@
 	{:else}
 		<PageHeader
 			title={category?.name ?? 'Kategori'}
-			count={loading ? undefined : list.items.length}
-			description={category && category.fileCount > LIMIT
-				? `Menampilkan ${LIMIT} file terbaru dari ${category.fileCount}.`
-				: undefined}
+			count={list.loading ? undefined : (list.total ?? undefined)}
 		/>
 
 		<StatusMessage error={list.error} notice={list.notice} />
 
-		{#if loading}
+		{#if list.loading}
 			<FileGridSkeleton />
 		{:else if list.items.length === 0 && !list.error}
 			<p class="py-12 text-center text-sm text-muted-foreground">Kategori ini belum berisi file.</p>
 		{:else}
 			<FileGrid {list} categoryName={() => category?.name} />
+			<LoadMore {list} />
 		{/if}
 	{/if}
 </div>

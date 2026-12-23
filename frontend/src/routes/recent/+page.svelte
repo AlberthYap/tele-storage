@@ -2,18 +2,16 @@
 	import { onMount } from 'svelte';
 	import FileGrid from '$lib/components/app/file-grid.svelte';
 	import FileGridSkeleton from '$lib/components/app/file-grid-skeleton.svelte';
+	import LoadMore from '$lib/components/app/load-more.svelte';
 	import PageHeader from '$lib/components/app/page-header.svelte';
 	import StatusMessage from '$lib/components/app/status-message.svelte';
-	import { getRecent } from '$lib/api/files';
+	import { searchFiles } from '$lib/api/files';
 	import { loadCategoryNames } from '$lib/file-page';
 	import { FileList } from '$lib/file-list.svelte';
 	import type { FileInfo } from '$lib/api/types';
 
-	const LIMIT = 60;
-
 	const list = new FileList();
 	let categoryName = $state<(id: string | null) => string | undefined>(() => undefined);
-	let loading = $state(true);
 
 	// Local calendar day (not UTC), so an upload at 01:00 WIB lands on the right day.
 	function dayKey(iso: string) {
@@ -48,20 +46,29 @@
 	});
 
 	onMount(async () => {
-		const [files, names] = await Promise.allSettled([getRecent(LIMIT), loadCategoryNames()]);
-		if (names.status === 'fulfilled') categoryName = names.value;
-		if (files.status === 'fulfilled') list.items = files.value.items;
-		else list.error = 'Gagal memuat upload terbaru. Coba lagi.';
-		loading = false;
+		// An unfiltered file list is ordered newest first, exactly what this view needs, and pages.
+		const [, names] = await Promise.all([
+			list.reset(
+				(offset, limit) => searchFiles({ offset, limit }),
+				'Gagal memuat upload terbaru. Coba lagi.'
+			),
+			loadCategoryNames()
+		]);
+		categoryName = names;
 	});
 </script>
 
 <div class="mx-auto flex w-full max-w-7xl flex-col gap-6">
-	<PageHeader title="Recent" description="{LIMIT} upload terakhir, dikelompokkan per hari." />
+	<PageHeader
+		title="Recent"
+		count={list.loading ? undefined : (list.total ?? undefined)}
+		countLabel="file"
+		description="Semua upload, terbaru di atas, dikelompokkan per hari."
+	/>
 
 	<StatusMessage error={list.error} notice={list.notice} />
 
-	{#if loading}
+	{#if list.loading}
 		<FileGridSkeleton />
 	{:else if list.items.length === 0 && !list.error}
 		<p class="py-12 text-center text-sm text-muted-foreground">
@@ -79,5 +86,6 @@
 				<FileGrid {list} files={group.files} {categoryName} />
 			</section>
 		{/each}
+		<LoadMore {list} />
 	{/if}
 </div>

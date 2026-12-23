@@ -1,6 +1,7 @@
 <script lang="ts">
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import FolderIcon from '@lucide/svelte/icons/folder';
+	import HashIcon from '@lucide/svelte/icons/hash';
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import StarIcon from '@lucide/svelte/icons/star';
 	import BarChartIcon from '@lucide/svelte/icons/chart-no-axes-column';
@@ -29,6 +30,7 @@
 	const items = [
 		{ title: 'Search', url: '/', icon: SearchIcon },
 		{ title: 'Categories', url: '/categories', icon: FolderIcon },
+		{ title: 'Tags', url: '/tags', icon: HashIcon },
 		{ title: 'Recent', url: '/recent', icon: ClockIcon },
 		{ title: 'Favorites', url: '/favorites', icon: StarIcon },
 		{ title: 'Statistics', url: '/stats', icon: BarChartIcon }

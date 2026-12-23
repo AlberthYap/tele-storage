@@ -11,7 +11,10 @@ export type SearchParams = {
 	offset?: number;
 };
 
-export function searchFiles(params: SearchParams): Promise<{ items: FileInfo[] }> {
+/** `total` comes only with the first page (offset 0); later pages skip the COUNT query. */
+export type FilePage = { items: FileInfo[]; total?: number };
+
+export function searchFiles(params: SearchParams): Promise<FilePage> {
 	const qs = new URLSearchParams();
 	if (params.q) qs.set('q', params.q);
 	if (params.categoryId) qs.set('categoryId', params.categoryId);
@@ -21,14 +24,6 @@ export function searchFiles(params: SearchParams): Promise<{ items: FileInfo[] }
 	qs.set('limit', String(params.limit ?? 20));
 	qs.set('offset', String(params.offset ?? 0));
 	return api.get(`/files?${qs.toString()}`);
-}
-
-export function getRecent(limit = 20): Promise<{ items: FileInfo[] }> {
-	return api.get(`/files/recent?limit=${limit}`);
-}
-
-export function getFavorites(limit = 20): Promise<{ items: FileInfo[] }> {
-	return api.get(`/files/favorites?limit=${limit}`);
 }
 
 export function getFileDetail(id: string): Promise<FileDetail> {

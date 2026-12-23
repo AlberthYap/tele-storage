@@ -11,6 +11,8 @@ export type FileInfo = {
 	createdAt: string;
 	/** ThumbHash (base64, ~25 bytes) for a blur-up placeholder; null for older files. */
 	preview: string | null;
+	/** Whether GET /files/:id/thumbnail serves an image; false for non-photos and older photos. */
+	hasThumbnail: boolean;
 };
 
 export type FileDetail = FileInfo & {

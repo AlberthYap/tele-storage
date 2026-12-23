@@ -1,3 +1,5 @@
+import { redis } from "./redis";
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 type MsgOpts = {
@@ -65,13 +67,63 @@ export async function getFile(fileId: string): Promise<{ file_path?: string }> {
   return call<{ file_id: string; file_path?: string }>("getFile", { file_id: fileId });
 }
 
+// Telegram guarantees a getFile link for at least an hour; cache the path a bit less than that
+// so a repeat thumbnail costs one request to Telegram instead of two (getFile + download).
+const FILE_PATH_TTL_SEC = 50 * 60;
+const filePathKey = (fileId: string) => `tg:file_path:${fileId}`;
+
+// The cache only saves a round trip, so it must never cost more than one: a slow or unreachable
+// Redis (ioredis queues commands while reconnecting) gives up after this and falls back to getFile.
+const CACHE_TIMEOUT_MS = 300;
+
+async function withTimeout<T>(op: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), CACHE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([op.catch(() => null), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function cachedFilePath(fileId: string): Promise<string | null> {
+  return withTimeout(redis.get(filePathKey(fileId)));
+}
+
+async function cacheFilePath(fileId: string, filePath: string | null): Promise<void> {
+  await withTimeout<unknown>(
+    filePath
+      ? redis.set(filePathKey(fileId), filePath, "EX", FILE_PATH_TTL_SEC)
+      : redis.del(filePathKey(fileId)),
+  );
+}
+
+const fileUrl = (filePath: string) => `https://api.telegram.org/file/bot${BOT_TOKEN()}/${filePath}`;
+
 // Downloads the raw file bytes from Telegram's file CDN (separate from the Bot API's JSON
-// endpoint). Used to proxy thumbnails/files to the browser without exposing BOT_TOKEN client-side.
-export async function downloadFile(fileId: string): Promise<Response> {
+// endpoint). Used to proxy small previews to the browser without exposing BOT_TOKEN client-side.
+// `cache: false` for one-off downloads (the ThumbHash source at upload), where storing the path
+// would only spend Redis commands.
+export async function downloadFile(
+  fileId: string,
+  { cache = true }: { cache?: boolean } = {},
+): Promise<Response> {
+  const cached = cache ? await cachedFilePath(fileId) : null;
+  if (cached) {
+    const res = await fetch(fileUrl(cached));
+    if (res.ok) return res;
+    // The link expired early (or the file moved): forget it and resolve a fresh one below.
+    await res.body?.cancel();
+    await cacheFilePath(fileId, null);
+  }
+
   const { file_path } = await getFile(fileId);
   if (!file_path) throw new Error(`getFile returned no file_path for ${fileId}`);
-  const res = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN()}/${file_path}`);
+  const res = await fetch(fileUrl(file_path));
   if (!res.ok) throw new Error(`failed to download file: ${res.status}`);
+  if (cache) await cacheFilePath(fileId, file_path);
   return res;
 }
 

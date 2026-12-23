@@ -334,6 +334,23 @@ describe("bot — topic renamed in Telegram", () => {
     expect(tgCalls).toEqual([]);
   });
 
+  test("a storage-group edit leaves another group's categories alone, even on the same thread id", async () => {
+    const OTHER_GROUP = -900000012;
+    const [mine] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Punya Storage", threadId: 506 })
+      .returning();
+    const [otherGroup] = await db
+      .insert(categories)
+      .values({ userId: OTHER_GROUP, name: "Punya Grup Lain", threadId: 506 })
+      .returning();
+
+    await topicEdited(506, { name: "Diganti" });
+    expect(await nameOf(mine!.id)).toBe("Diganti");
+    expect(await nameOf(otherGroup!.id)).toBe("Punya Grup Lain");
+    await db.delete(categories).where(eq(categories.userId, OTHER_GROUP));
+  });
+
   test("icon-only edits change nothing", async () => {
     const [cat] = await db
       .insert(categories)

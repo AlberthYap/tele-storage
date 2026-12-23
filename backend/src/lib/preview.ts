@@ -40,7 +40,7 @@ export function jpegToThumbHash(jpeg: Uint8Array): string {
 // Best-effort: a missing preview only costs the blur placeholder, so failures resolve to null.
 export async function fetchThumbHash(fileId: string): Promise<string | null> {
   try {
-    const res = await downloadFile(fileId);
+    const res = await downloadFile(fileId, { cache: false });
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_SOURCE_BYTES) return null;
     return jpegToThumbHash(bytes);

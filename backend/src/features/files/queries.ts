@@ -216,7 +216,7 @@ export async function insertFileWithTags(
   });
 }
 
-export async function searchFiles(args: {
+export type FileFilter = {
   userId: number;
   q?: string;
   categoryId?: string;
@@ -227,9 +227,13 @@ export async function searchFiles(args: {
   uploadDateTo?: string;
   fileType?: string;
   favorite?: boolean;
-  limit: number;
-  offset: number;
-}): Promise<FileRow[]> {
+};
+
+// Newest first; id breaks ties (a batch can share a timestamp) so offset pages never repeat or
+// skip a file.
+const newestFirst = [desc(files.createdAt), desc(files.id)];
+
+function fileConditions(args: FileFilter) {
   const conditions = [eq(files.userId, args.userId)];
 
   if (args.favorite) conditions.push(eq(files.isFavorite, true));
@@ -263,13 +267,27 @@ export async function searchFiles(args: {
     conditions.push(inArray(files.id, fileIdsWithTags));
   }
 
+  return and(...conditions);
+}
+
+export async function searchFiles(
+  args: FileFilter & { limit: number; offset: number },
+): Promise<FileRow[]> {
   return db
     .select()
     .from(files)
-    .where(and(...conditions))
-    .orderBy(desc(files.createdAt))
+    .where(fileConditions(args))
+    .orderBy(...newestFirst)
     .limit(args.limit)
     .offset(args.offset);
+}
+
+export async function countFiles(args: FileFilter): Promise<number> {
+  const rows = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(files)
+    .where(fileConditions(args));
+  return rows[0]?.count ?? 0;
 }
 
 export async function getFileById(id: string): Promise<FileRow | undefined> {
@@ -327,7 +345,7 @@ export async function getRecentFiles(userId: number, limit = 20): Promise<FileRo
     .select()
     .from(files)
     .where(eq(files.userId, userId))
-    .orderBy(desc(files.createdAt))
+    .orderBy(...newestFirst)
     .limit(limit);
 }
 
@@ -340,7 +358,7 @@ export async function getFavoriteFiles(
     .select()
     .from(files)
     .where(and(eq(files.userId, userId), eq(files.isFavorite, true)))
-    .orderBy(desc(files.createdAt))
+    .orderBy(...newestFirst)
     .limit(limit)
     .offset(offset);
 }

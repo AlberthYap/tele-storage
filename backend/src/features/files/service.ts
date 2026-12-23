@@ -1,6 +1,7 @@
 import {
   insertFileWithTags,
   searchFiles,
+  countFiles,
   getFileById,
   getFileByIdForUser,
   getOrInsertTag,
@@ -84,10 +85,13 @@ export async function listFiles(args: {
   favorite?: boolean;
   limit: number;
   offset: number;
-}): Promise<{ items: FileInfo[] }> {
-  const rows = await searchFiles(args);
+}): Promise<{ items: FileInfo[]; total?: number }> {
+  // The total only matters for the first page (header count, paging); later pages skip the
+  // extra COUNT query so scrolling costs one query per page.
+  if (args.offset > 0) return { items: (await searchFiles(args)).map(toFileInfo) };
+  const [rows, total] = await Promise.all([searchFiles(args), countFiles(args)]);
 
-  return { items: rows.map(toFileInfo) };
+  return { items: rows.map(toFileInfo), total };
 }
 
 export async function listRecent(userId: number, limit = 20): Promise<{ items: FileInfo[] }> {
@@ -133,12 +137,14 @@ export async function getThumbnail(
   userId: number,
 ): Promise<ServiceResult<{ body: ReadableStream<Uint8Array>; contentType: string }>> {
   const row = await getFileByIdForUser(id, userId);
-  if (!row || row.fileType !== "photo") {
+  // Only the small preview size is ever proxied. Older rows without one get no thumbnail rather
+  // than the full-resolution photo: the server must not pull whole files (PRD 13.1), and on Vercel
+  // that would cost 10-20x the bandwidth and function time of a thumbnail.
+  if (!row || row.fileType !== "photo" || !row.thumbFileId) {
     return { ok: false, error: { code: "NOT_FOUND", message: "thumbnail tidak tersedia" } };
   }
   try {
-    // Prefer the small preview size; full-resolution photos are only a fallback for older rows.
-    const res = await downloadFile(row.thumbFileId ?? row.fileId);
+    const res = await downloadFile(row.thumbFileId);
     if (!res.body) {
       return { ok: false, error: { code: "TELEGRAM_ERROR", message: "file kosong" } };
     }
@@ -288,18 +294,21 @@ export async function syncCategoryTopicName(categoryId: string, name: string): P
   if (row) await renameCategoryTopic(row.threadId, name);
 }
 
-// The other direction: a topic renamed by hand in Telegram renames its categories. Topics in the
-// storage group can belong to any namespace; in another group only that group's own categories
-// (namespaced by chat id) use its thread ids. A name already taken in a namespace is skipped.
+// The other direction: a topic renamed by hand in Telegram renames its categories. In another
+// group only that group's own categories (namespaced by chat id) use its thread ids. A name already
+// taken in a namespace is skipped.
 export async function renameCategoriesForTopic(
   chatId: number,
   threadId: number,
   name: string,
 ): Promise<{ renamed: string[]; conflicts: string[] }> {
   const trimmed = name.trim();
-  const rows = await getCategoriesByThread(
-    threadId,
-    chatId === storageChatId() ? undefined : chatId,
+  const inStorage = chatId === storageChatId();
+  // Another group's categories (negative namespace) can carry thread ids of *that* group's topics,
+  // which may collide with storage-group ids, so a storage-group edit only touches the storage
+  // namespace itself and private users (positive ids), whose topics only ever live there.
+  const rows = (await getCategoriesByThread(threadId, inStorage ? undefined : chatId)).filter(
+    (row) => !inStorage || row.userId === chatId || row.userId > 0,
   );
   const renamed: string[] = [];
   const conflicts: string[] = [];
@@ -487,5 +496,6 @@ function toFileInfo(row: Awaited<ReturnType<typeof getFileById>> & {}): FileInfo
     isFavorite: row!.isFavorite,
     createdAt: row!.createdAt,
     preview: row!.preview,
+    hasThumbnail: row!.fileType === "photo" && row!.thumbFileId !== null,
   };
 }

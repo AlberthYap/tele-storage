@@ -41,6 +41,7 @@ const ERROR_STATUS: Record<string, number> = {
   NOT_FOUND: 404,
   CONFLICT: 409,
   TELEGRAM_ERROR: 502,
+  RATE_LIMITED: 429,
 };
 
 function unwrap<T>(r: ServiceResult<T>, set: { status?: number | string }): T | ServiceError {

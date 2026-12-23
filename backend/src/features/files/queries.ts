@@ -1,4 +1,4 @@
-import { eq, desc, sql, and, inArray, gte, lte, isNotNull } from "drizzle-orm";
+import { eq, desc, sql, and, or, inArray, gte, lte, isNotNull } from "drizzle-orm";
 import { db } from "../../shared/db";
 import { files, categories, tags, fileTags } from "./schema";
 
@@ -31,41 +31,66 @@ export async function insertCategory(
 
 // Insert-or-adopt on the (user_id, name) unique index: concurrent webhooks for the same topic
 // (e.g. an album) all resolve to one row instead of all-but-one throwing a unique violation.
-export async function upsertCategoryForThread(
+// Adopting an existing category only links the source topic; its storage topic (threadId) stays.
+export async function upsertCategoryForSourceThread(
   userId: number,
   name: string,
-  threadId: number,
+  sourceThreadId: number,
 ): Promise<{ id: string; name: string }> {
   const rows = await db
     .insert(categories)
-    .values({ userId, name, threadId })
-    .onConflictDoUpdate({ target: [categories.userId, categories.name], set: { threadId } })
+    .values({ userId, name, sourceThreadId })
+    .onConflictDoUpdate({ target: [categories.userId, categories.name], set: { sourceThreadId } })
     .returning({ id: categories.id, name: categories.name });
   return rows[0]!;
 }
 
-export async function getCategoryByThreadId(
+// The category made from topic `threadId` of the group `userId` uploads from. In the storage
+// group's own namespace a topic the bot created there (threadId) counts as well.
+export async function getCategoryBySourceThread(
   userId: number,
   threadId: number,
+  includeStorageTopic: boolean,
 ): Promise<CategoryRow | undefined> {
+  const bySource = eq(categories.sourceThreadId, threadId);
   const rows = await db
     .select()
     .from(categories)
-    .where(and(eq(categories.userId, userId), eq(categories.threadId, threadId)));
+    .where(
+      and(
+        eq(categories.userId, userId),
+        includeStorageTopic ? or(bySource, eq(categories.threadId, threadId)) : bySource,
+      ),
+    );
   return rows[0];
 }
 
-// Categories linked to a forum topic. Without userId it spans every namespace, since topics in
-// the storage group are created for categories of any user or group.
-export async function getCategoriesByThread(
+// Categories whose STORAGE topic is `threadId`, in every namespace (the storage group holds topics
+// for categories of any user or group), plus the storage group's own source-topic categories.
+export async function getCategoriesByStorageTopic(
   threadId: number,
-  userId?: number,
+  storageChatId: number,
 ): Promise<CategoryRow[]> {
-  const byThread = eq(categories.threadId, threadId);
   return db
     .select()
     .from(categories)
-    .where(userId === undefined ? byThread : and(byThread, eq(categories.userId, userId)));
+    .where(
+      or(
+        eq(categories.threadId, threadId),
+        and(eq(categories.userId, storageChatId), eq(categories.sourceThreadId, threadId)),
+      ),
+    );
+}
+
+// Categories of group `userId` made from its own topic `threadId`.
+export async function getCategoriesBySourceTopic(
+  userId: number,
+  threadId: number,
+): Promise<CategoryRow[]> {
+  return db
+    .select()
+    .from(categories)
+    .where(and(eq(categories.userId, userId), eq(categories.sourceThreadId, threadId)));
 }
 
 export async function getCategoryById(id: string): Promise<CategoryRow | undefined> {
@@ -196,21 +221,45 @@ export async function insertFile(args: {
   return rows[0]?.id ?? null; // null means file already exists (ON CONFLICT DO NOTHING)
 }
 
+export class ForeignOwnershipError extends Error {
+  constructor() {
+    super("category or tag does not belong to the file's user");
+    this.name = "ForeignOwnershipError";
+  }
+}
+
 // File row + tag links in one transaction, so a failing tag insert can't leave a tagless file
-// behind that later retries would skip as a "duplicate".
+// behind that later retries would skip as a "duplicate". The category and tags must belong to
+// the same user namespace as the file: the ids come from Telegram callback data, which a client
+// can forge, and the foreign keys alone only check that the rows exist.
 export async function insertFileWithTags(
   args: Parameters<typeof insertFile>[0],
   tagIds: string[],
 ): Promise<string | null> {
+  const uniqueTagIds = [...new Set(tagIds)];
   return db.transaction(async (tx) => {
+    if (args.categoryId) {
+      const cat = await tx
+        .select({ id: categories.id })
+        .from(categories)
+        .where(and(eq(categories.id, args.categoryId), eq(categories.userId, args.userId)));
+      if (cat.length === 0) throw new ForeignOwnershipError();
+    }
+    if (uniqueTagIds.length > 0) {
+      const owned = await tx
+        .select({ id: tags.id })
+        .from(tags)
+        .where(and(inArray(tags.id, uniqueTagIds), eq(tags.userId, args.userId)));
+      if (owned.length !== uniqueTagIds.length) throw new ForeignOwnershipError();
+    }
     const rows = await tx
       .insert(files)
       .values(args)
       .onConflictDoNothing({ target: [files.userId, files.fileUniqueId] })
       .returning({ id: files.id });
     const id = rows[0]?.id ?? null;
-    if (id && tagIds.length > 0) {
-      await tx.insert(fileTags).values(tagIds.map((tagId) => ({ fileId: id, tagId })));
+    if (id && uniqueTagIds.length > 0) {
+      await tx.insert(fileTags).values(uniqueTagIds.map((tagId) => ({ fileId: id, tagId })));
     }
     return id;
   });

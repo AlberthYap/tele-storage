@@ -6,7 +6,7 @@ const LOGIN_COOLDOWN = 30; // seconds between new codes, per user
 const REFRESH_TTL = 30 * 24 * 60 * 60; // 30 days
 const LOGIN_ATTEMPT_WINDOW = 60; // seconds
 const LOGIN_ATTEMPT_MAX = 10; // attempts allowed per client IP per window
-const LOGIN_ATTEMPT_GLOBAL_MAX = 100; // ceiling across all clients per window
+const LOGIN_FAILURE_GLOBAL_MAX = 100; // failed attempts across all clients per window
 
 const K = {
   loginCode: (code: string) => `auth:login_code:${code}`,
@@ -49,16 +49,27 @@ export async function createLoginCode(userId: number): Promise<CreateLoginCodeRe
 
 // Fixed-window rate limit on POST /auth/login attempts, independent of the per-user cooldown
 // above — this guards against brute-forcing the 6-digit code itself via direct HTTP requests.
-// Per client IP, so one noisy client can't lock everyone else out, plus a higher global ceiling
-// that still bounds total guesses if an attacker rotates IPs / spoofs forwarding headers.
+// Per client IP, plus a global ceiling on *failed* guesses that still bounds the total if an
+// attacker rotates IPs. The global counter only sees attempts that passed the per-IP limit and
+// then failed, so one client (capped at LOGIN_ATTEMPT_MAX per window) can't exhaust it and lock
+// every other user out of login.
+const loginBucket = () => Math.floor(Date.now() / 1000 / LOGIN_ATTEMPT_WINDOW);
+
 export async function registerLoginAttempt(clientIp = "unknown"): Promise<boolean> {
-  const bucket = Math.floor(Date.now() / 1000 / LOGIN_ATTEMPT_WINDOW);
+  const bucket = loginBucket();
   const ipKey = K.loginAttempts(`ip:${clientIp}`, bucket);
-  const globalKey = K.loginAttempts("global", bucket);
-  const [ipCount, globalCount] = await Promise.all([redis.incr(ipKey), redis.incr(globalKey)]);
+  const ipCount = await redis.incr(ipKey);
   if (ipCount === 1) await redis.expire(ipKey, LOGIN_ATTEMPT_WINDOW);
-  if (globalCount === 1) await redis.expire(globalKey, LOGIN_ATTEMPT_WINDOW);
-  return ipCount <= LOGIN_ATTEMPT_MAX && globalCount <= LOGIN_ATTEMPT_GLOBAL_MAX;
+  if (ipCount > LOGIN_ATTEMPT_MAX) return false;
+  const failures = Number(await redis.get(K.loginAttempts("global_failed", bucket)));
+  return failures < LOGIN_FAILURE_GLOBAL_MAX;
+}
+
+// Called after an attempt that passed registerLoginAttempt but presented a wrong code.
+export async function registerLoginFailure(): Promise<void> {
+  const key = K.loginAttempts("global_failed", loginBucket());
+  const count = await redis.incr(key);
+  if (count === 1) await redis.expire(key, LOGIN_ATTEMPT_WINDOW);
 }
 
 // GETDEL is atomic, so two concurrent requests can never redeem the same single-use code.

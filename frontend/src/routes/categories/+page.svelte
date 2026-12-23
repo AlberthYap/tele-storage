@@ -50,7 +50,8 @@
 	}
 
 	function messageFor(err: unknown, fallback: string) {
-		if (err instanceof ApiError && err.status === 409) return err.message; // e.g. name taken / still in use
+		// 409: name taken / still in use; 429: per-user topic quota reached
+		if (err instanceof ApiError && (err.status === 409 || err.status === 429)) return err.message;
 		if (err instanceof ApiError && err.status === 422) return 'Nama tidak valid (1–100 karakter).';
 		return fallback;
 	}

@@ -2,7 +2,9 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db } from "../../shared/db";
 import { redis } from "../../lib/redis";
-import { categories, files } from "../files/schema";
+import { categories, files, tags } from "../files/schema";
+import { ingestFile } from "../files";
+import { topicQuotaKey, updateCategory } from "../files/service";
 import { cleanupAuthKeysForUser } from "../auth/test-helpers";
 import { handleCallbackQuery, handleFile, handleText } from "./service";
 import { claimUpdate } from "./queries";
@@ -194,6 +196,81 @@ describe("bot — callback buttons", () => {
     expect(tgCalls[0]?.method).toBe("answerCallbackQuery");
   });
 
+  test("forged callback data cannot pick another namespace's category or tag", async () => {
+    const [foreignCat] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Victim Cat" })
+      .returning();
+    const [foreignTag] = await db
+      .insert(tags)
+      .values({ userId: GROUP_CHAT, name: "victim-tag" })
+      .returning();
+    const [ownCat] = await db
+      .insert(categories)
+      .values({ userId: PRIVATE_CHAT, name: "Own Cat" })
+      .returning();
+    try {
+      await handleFile(PRIVATE_CHAT, PRIVATE_CHAT, documentMsg("f.pdf"), false);
+
+      await handleCallbackQuery(PRIVATE_CHAT, PRIVATE_CHAT, `cat:${foreignCat!.id}`, 5, null, "c1");
+      let session = await getSession(PRIVATE_CHAT);
+      expect(session?.step).toBe(UploadStep.AwaitingCategory);
+      expect(session?.categoryId).toBeFalsy();
+
+      await handleCallbackQuery(PRIVATE_CHAT, PRIVATE_CHAT, `cat:${ownCat!.id}`, 5, null, "c2");
+      await handleCallbackQuery(PRIVATE_CHAT, PRIVATE_CHAT, `tag:${foreignTag!.id}`, 5, null, "c3");
+      session = await getSession(PRIVATE_CHAT);
+      expect(session?.categoryId).toBe(ownCat!.id);
+      expect(session?.tagIds).toEqual([]);
+    } finally {
+      await db.delete(categories).where(eq(categories.id, foreignCat!.id));
+      await db.delete(tags).where(eq(tags.id, foreignTag!.id));
+    }
+  });
+
+  test("ingestFile refuses a category or tag of another namespace", async () => {
+    const [foreignCat] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Victim Cat 2" })
+      .returning();
+    const [foreignTag] = await db
+      .insert(tags)
+      .values({ userId: GROUP_CHAT, name: "victim-tag-2" })
+      .returning();
+    const [ownCat] = await db
+      .insert(categories)
+      .values({ userId: PRIVATE_CHAT, name: "Own Cat 2" })
+      .returning();
+    const base = {
+      userId: PRIVATE_CHAT,
+      fileName: "x.pdf",
+      fileType: "document",
+      mimeType: "application/pdf",
+      fileSize: 1,
+      fileId: "fid",
+      fileUniqueId: `own-${Date.now()}`,
+      storageChatId: "-100",
+      storageMessageId: 1,
+      originalChatId: String(PRIVATE_CHAT),
+      originalMessageId: 1,
+      caption: null,
+      eventDate: null,
+    };
+    try {
+      await expect(
+        ingestFile({ ...base, categoryId: foreignCat!.id, tagIds: [] }),
+      ).rejects.toThrow();
+      await expect(
+        ingestFile({ ...base, categoryId: ownCat!.id, tagIds: [foreignTag!.id] }),
+      ).rejects.toThrow();
+      const saved = await db.select().from(files).where(eq(files.userId, PRIVATE_CHAT));
+      expect(saved).toHaveLength(0);
+    } finally {
+      await db.delete(categories).where(eq(categories.id, foreignCat!.id));
+      await db.delete(tags).where(eq(tags.id, foreignTag!.id));
+    }
+  });
+
   test("long category lists are paged, and the page button edits the tapped message", async () => {
     await db.insert(categories).values(
       Array.from({ length: 10 }, (_, i) => ({
@@ -334,15 +411,16 @@ describe("bot — topic renamed in Telegram", () => {
     expect(tgCalls).toEqual([]);
   });
 
-  test("a storage-group edit leaves another group's categories alone, even on the same thread id", async () => {
+  test("a storage-group edit leaves another group's own-topic categories alone, even on the same id", async () => {
     const OTHER_GROUP = -900000012;
     const [mine] = await db
       .insert(categories)
-      .values({ userId: GROUP_CHAT, name: "Punya Storage", threadId: 506 })
+      .values({ userId: GROUP_CHAT, name: "Punya Storage", sourceThreadId: 506 })
       .returning();
+    // Made from topic 506 of OTHER_GROUP itself: a different group's id space.
     const [otherGroup] = await db
       .insert(categories)
-      .values({ userId: OTHER_GROUP, name: "Punya Grup Lain", threadId: 506 })
+      .values({ userId: OTHER_GROUP, name: "Punya Grup Lain", sourceThreadId: 506 })
       .returning();
 
     await topicEdited(506, { name: "Diganti" });
@@ -380,15 +458,90 @@ describe("bot — topic renamed in Telegram", () => {
     process.env.STORAGE_CHAT_ID = "-1009999";
     const [own] = await db
       .insert(categories)
-      .values({ userId: GROUP_CHAT, name: "Grup", threadId: 505 })
+      .values({ userId: GROUP_CHAT, name: "Grup", sourceThreadId: 505 })
       .returning();
     const [other] = await db
       .insert(categories)
       .values({ userId: OTHER_USER, name: "Orang Lain", threadId: 505 })
       .returning();
+    // The group's category whose STORAGE topic happens to share the number: not this topic.
+    const [ownStorage] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Grup Storage", threadId: 505 })
+      .returning();
 
     await topicEdited(505, { name: "Grup Baru" });
     expect(await nameOf(own!.id)).toBe("Grup Baru");
     expect(await nameOf(other!.id)).toBe("Orang Lain");
+    expect(await nameOf(ownStorage!.id)).toBe("Grup Storage");
+  });
+});
+
+describe("bot — group topic vs storage topic ids", () => {
+  const saved = process.env.STORAGE_CHAT_ID;
+  const STORAGE = -1009999;
+
+  beforeEach(() => {
+    process.env.STORAGE_CHAT_ID = String(STORAGE);
+  });
+
+  afterEach(async () => {
+    process.env.STORAGE_CHAT_ID = saved;
+    await db.delete(files).where(eq(files.userId, GROUP_CHAT));
+    await db.delete(categories).where(eq(categories.userId, GROUP_CHAT));
+    await db.delete(tags).where(eq(tags.userId, GROUP_CHAT));
+    await redis.del(topicQuotaKey(GROUP_CHAT));
+  });
+
+  test("a file uploaded in a group topic is not copied into the storage topic with that number", async () => {
+    // Someone else's category owns storage topic 777.
+    const [victim] = await db
+      .insert(categories)
+      .values({ userId: PRIVATE_CHAT, name: "Kerja", threadId: 777 })
+      .returning();
+
+    const msg = {
+      ...documentMsg("liburan.pdf", GROUP_CHAT),
+      chat: { id: GROUP_CHAT, type: "supergroup" },
+      message_thread_id: 777,
+      reply_to_message: { forum_topic_created: { name: "Liburan" } },
+    };
+    await handleFile(GROUP_CHAT, 900000009, msg, true);
+    await handleCallbackQuery(GROUP_CHAT, 900000009, "date:skip", 5, 777, "g1");
+    await handleCallbackQuery(GROUP_CHAT, 900000009, "confirm:save", 5, 777, "g2");
+
+    const copy = tgCalls.find((c) => c.method === "copyMessage");
+    expect(copy?.body.chat_id).toBe(STORAGE);
+    expect(copy?.body.message_thread_id).toBeUndefined();
+
+    const [cat] = await db.select().from(categories).where(eq(categories.userId, GROUP_CHAT));
+    expect(cat).toMatchObject({ name: "Liburan", sourceThreadId: 777, threadId: null });
+    expect((await db.select().from(categories).where(eq(categories.id, victim!.id)))[0]!.name).toBe(
+      "Kerja",
+    );
+  });
+
+  test("renaming a group's own-topic category from the web leaves storage topics alone", async () => {
+    const [cat] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Liburan", sourceThreadId: 777 })
+      .returning();
+    const result = await updateCategory(cat!.id, GROUP_CHAT, "Liburan 2");
+    expect(result.ok).toBe(true);
+    expect(tgCalls.filter((c) => c.method === "editForumTopic")).toEqual([]);
+  });
+
+  test("in the storage group's own namespace its source topic is the storage topic", async () => {
+    process.env.STORAGE_CHAT_ID = String(GROUP_CHAT);
+    const [cat] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Arsip", sourceThreadId: 888 })
+      .returning();
+    await updateCategory(cat!.id, GROUP_CHAT, "Arsip 2");
+    expect(tgCalls.find((c) => c.method === "editForumTopic")?.body).toMatchObject({
+      chat_id: GROUP_CHAT,
+      message_thread_id: 888,
+      name: "Arsip 2",
+    });
   });
 });

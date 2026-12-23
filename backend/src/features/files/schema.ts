@@ -17,12 +17,19 @@ export const categories = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     userId: bigint("user_id", { mode: "number" }).notNull(),
     name: text("name").notNull(),
-    threadId: bigint("thread_id", { mode: "number" }), // linked Telegram forum topic; null for private-chat categories
+    // Forum topic in the STORAGE group that this category's files are copied into. Only ever set
+    // from a topic the bot created there (createCategoryTopic).
+    threadId: bigint("thread_id", { mode: "number" }),
+    // Forum topic in the group the files were uploaded from (namespace user_id), when the category
+    // was made from that topic. A different group's id space: never use it as a storage topic,
+    // except in the storage group's own namespace, where the two are the same group.
+    sourceThreadId: bigint("source_thread_id", { mode: "number" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [
     uniqueIndex("categories_user_name_uidx").on(t.userId, t.name),
     index("categories_user_thread_idx").on(t.userId, t.threadId),
+    index("categories_user_source_thread_idx").on(t.userId, t.sourceThreadId),
   ],
 );
 

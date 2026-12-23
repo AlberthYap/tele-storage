@@ -2,12 +2,14 @@ import {
   createLoginCode,
   consumeLoginCode,
   registerLoginAttempt,
+  registerLoginFailure,
   trackRefreshJti,
   consumeRefreshJti,
   revokeRefreshJti,
   type CreateLoginCodeResult,
 } from "./session";
 import { signToken, verifyToken } from "./jwt";
+import { isAuthorized } from "../../lib/authorized";
 
 const ACCESS_TTL = "15m";
 const REFRESH_TTL = "30d";
@@ -39,7 +41,11 @@ export async function login(
   const allowed = await registerLoginAttempt(clientIp);
   if (!allowed) return "RATE_LIMITED";
   const userId = await consumeLoginCode(code);
-  if (!userId) return null;
+  if (!userId) {
+    await registerLoginFailure();
+    return null;
+  }
+  if (!isAuthorized(userId)) return null;
 
   return issueTokenPair(userId);
 }
@@ -55,6 +61,8 @@ export async function refresh(refreshToken: string): Promise<TokenPair | null> {
   if (!payload.jti) return null;
   const userId = await consumeRefreshJti(payload.jti);
   if (!userId) return null; // already used or revoked
+  // A chat removed from AUTHORIZED_CHAT_IDS must not keep its session alive by rotating.
+  if (!isAuthorized(userId)) return null;
 
   return issueTokenPair(userId);
 }
@@ -72,7 +80,9 @@ export async function verifyAccessToken(token: string): Promise<number | null> {
   try {
     const { userId } = await verifyToken(token, "access");
 
-    return userId;
+    // Checked on every request, so removing a chat from the allowlist cuts off its dashboard
+    // access immediately instead of when its 30-day refresh chain runs out.
+    return isAuthorized(userId) ? userId : null;
   } catch {
     return null;
   }

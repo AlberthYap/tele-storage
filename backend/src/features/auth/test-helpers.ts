@@ -19,3 +19,14 @@ export async function cleanupLoginAttemptCounter(): Promise<void> {
   const keys = await redis.keys("auth:login_attempts:*");
   if (keys.length > 0) await redis.del(...keys);
 }
+
+// verifyAccessToken/refresh/login require the user to be in AUTHORIZED_CHAT_IDS. Adds the fake
+// test users for the duration of a test file; call the returned function in afterAll.
+export function allowTestUsers(...userIds: number[]): () => void {
+  const saved = process.env.AUTHORIZED_CHAT_IDS;
+  process.env.AUTHORIZED_CHAT_IDS = [saved ?? "", ...userIds].filter(Boolean).join(",");
+  return () => {
+    if (saved === undefined) delete process.env.AUTHORIZED_CHAT_IDS;
+    else process.env.AUTHORIZED_CHAT_IDS = saved;
+  };
+}

@@ -11,11 +11,12 @@ import {
 import { eq } from "drizzle-orm";
 import { app } from "../../app";
 import { redis } from "../../lib/redis";
+import { RESEND_QUOTA_MAX, TOPIC_QUOTA_MAX, resendQuotaKey, topicQuotaKey } from "./service";
 import { db } from "../../shared/db";
 import { files, categories, tags } from "./schema";
 import { insertFile } from "./queries";
 import { issueLoginCode, login } from "../auth/service";
-import { cleanupAuthKeysForUser } from "../auth/test-helpers";
+import { allowTestUsers, cleanupAuthKeysForUser } from "../auth/test-helpers";
 
 // Clearly-fake userId so these tests never touch real catalog data.
 const TEST_USER = 900000005;
@@ -23,8 +24,10 @@ const TEST_USER = 900000005;
 // Issuing a login code is rate-limited per user (see auth/session.ts), so this file logs in
 // once and reuses the access token across tests instead of calling getAccessToken() per test.
 let accessToken: string;
+let restoreAllowlist: () => void;
 
 beforeAll(async () => {
+  restoreAllowlist = allowTestUsers(TEST_USER);
   const codeResult = await issueLoginCode(TEST_USER);
   if (!("code" in codeResult)) throw new Error("expected a code, got cooldown");
   const tokens = await login(codeResult.code);
@@ -32,7 +35,10 @@ beforeAll(async () => {
   accessToken = tokens.accessToken;
 });
 
-afterAll(() => cleanupAuthKeysForUser(TEST_USER));
+afterAll(async () => {
+  restoreAllowlist();
+  await cleanupAuthKeysForUser(TEST_USER);
+});
 
 function authedReq(method: string, path: string, token: string, body?: unknown) {
   return app.handle(
@@ -73,7 +79,8 @@ describe("categories HTTP routes", () => {
   let botCalls: { method: string; body: Record<string, unknown> }[] = [];
   let failTopics = false;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await redis.del(topicQuotaKey(TEST_USER));
     botCalls = [];
     failTopics = false;
     process.env.STORAGE_CHAT_ID = "-1009999";
@@ -88,9 +95,29 @@ describe("categories HTTP routes", () => {
     }) as unknown as typeof fetch;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     globalThis.fetch = originalFetch;
     process.env.STORAGE_CHAT_ID = originalChatId;
+    await redis.del(topicQuotaKey(TEST_USER));
+  });
+
+  test("429 once the per-user topic quota is spent, with no topic call or new category", async () => {
+    const create = await authedReq("POST", "/categories", accessToken, { name: "Quota Cat" });
+    const { id } = (await create.json()) as { id: string };
+    await redis.set(topicQuotaKey(TEST_USER), String(TOPIC_QUOTA_MAX), "EX", 60);
+    botCalls = [];
+
+    const blocked = await authedReq("POST", "/categories", accessToken, { name: "Quota Cat 2" });
+    expect(blocked.status).toBe(429);
+    const rename = await authedReq("PATCH", `/categories/${id}`, accessToken, {
+      name: "Quota Cat Renamed",
+    });
+    expect(rename.status).toBe(429);
+    expect(botCalls).toEqual([]);
+    const names = (await db.select().from(categories).where(eq(categories.userId, TEST_USER))).map(
+      (c) => c.name,
+    );
+    expect(names).toEqual(["Quota Cat"]);
   });
 
   test("create makes a forum topic and rename renames it", async () => {
@@ -491,9 +518,10 @@ describe("bulk resend", () => {
   let calls: { method: string; body: Record<string, unknown> }[] = [];
   let fail = false;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     calls = [];
     fail = false;
+    await redis.del(resendQuotaKey(TEST_USER));
     globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
       const method = String(url).split("/").pop()!;
       const body = JSON.parse(String(init?.body ?? "{}"));
@@ -505,8 +533,9 @@ describe("bulk resend", () => {
       );
     }) as unknown as typeof fetch;
   });
-  afterEach(() => {
+  afterEach(async () => {
     globalThis.fetch = originalFetch;
+    await redis.del(resendQuotaKey(TEST_USER));
   });
 
   test("one copyMessages call per storage chat, ids ascending, other users' files skipped", async () => {
@@ -535,6 +564,24 @@ describe("bulk resend", () => {
     fail = true;
     const res = await authedReq("POST", "/files/resend", accessToken, { ids: [a] });
     expect(res.status).toBe(502);
+  });
+
+  test("429 once the per-user quota is spent; a rejected request reserves nothing", async () => {
+    const a = await insertFile(fileArgs({ storageMessageId: 11 }));
+    const b = await insertFile(fileArgs({ storageMessageId: 12 }));
+    await redis.set(resendQuotaKey(TEST_USER), String(RESEND_QUOTA_MAX - 1), "EX", 60);
+
+    const bulk = await authedReq("POST", "/files/resend", accessToken, { ids: [a, b] });
+    expect(bulk.status).toBe(429);
+    expect(calls).toEqual([]);
+    expect(await redis.get(resendQuotaKey(TEST_USER))).toBe(String(RESEND_QUOTA_MAX - 1));
+
+    // The last unit of quota still fits a single resend (shared quota), then that is spent too.
+    const one = await authedReq("POST", "/files/resend", accessToken, { ids: [a] });
+    expect(one.status).toBe(200);
+    const single = await authedReq("POST", `/files/${b}/resend`, accessToken);
+    expect(single.status).toBe(429);
+    expect(calls).toHaveLength(1);
   });
 
   test("rejects an empty list and more than 100 ids", async () => {

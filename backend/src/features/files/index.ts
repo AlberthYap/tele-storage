@@ -15,7 +15,7 @@ export {
   getFileByUniqueId,
   toggleFavorite,
   searchFiles,
-  getCategoryById,
+  getCategoryByIdForUser,
   renameCategory,
   deleteCategory,
   countFilesByCategory,

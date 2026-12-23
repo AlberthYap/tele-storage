@@ -6,7 +6,7 @@ import {
   getFileByIdForUser,
   getFilesByIdsForUser,
   getOrInsertTag,
-  upsertCategoryForThread,
+  upsertCategoryForSourceThread,
   getTagsForFile,
   getCategoriesByUser,
   getTagsByUser,
@@ -19,7 +19,7 @@ import {
   toggleFavorite,
   deleteFile,
   getCategoryByIdForUser,
-  getCategoryByThreadId,
+  getCategoryBySourceThread,
   getTagByIdForUser,
   countFilesByCategory,
   getRecentFiles,
@@ -29,8 +29,10 @@ import {
   getStats,
   updateCategoryThreadId,
   getCategoryById,
-  getCategoriesByThread,
+  getCategoriesByStorageTopic,
+  getCategoriesBySourceTopic,
 } from "./queries";
+import type { CategoryRow } from "./queries";
 import {
   COPY_MESSAGES_MAX,
   copyMessage,
@@ -40,6 +42,7 @@ import {
   editForumTopic,
 } from "../../lib/telegram";
 import { logger } from "../../lib/logger";
+import { redis } from "../../lib/redis";
 import type { ServiceResult, FileInfo, FileDetail } from "./types";
 
 const PG_UNIQUE_VIOLATION = "23505";
@@ -171,6 +174,55 @@ export async function getThumbnail(
   }
 }
 
+// ─── Per-user quotas ──────────────────────────────────────────────────────────
+
+// Resends and forum-topic edits make the shared bot call Telegram, which limits calls per bot, so
+// one user looping requests could put the bot into flood waits for everyone. Fixed-window quotas
+// in Redis, per user namespace.
+type Quota = { name: string; max: number; windowSec: number; message: string };
+
+// Counted in files (a bulk resend of 100 costs 100), shared by single and bulk resend.
+export const RESEND_QUOTA_MAX = 300;
+const RESEND_QUOTA: Quota = {
+  name: "resend",
+  max: RESEND_QUOTA_MAX,
+  windowSec: 10 * 60,
+  message: `Batas kirim ${RESEND_QUOTA_MAX} file per 10 menit tercapai. Coba lagi nanti.`,
+};
+
+// Web category create and rename, each of which creates or edits a forum topic.
+export const TOPIC_QUOTA_MAX = 20;
+const TOPIC_QUOTA: Quota = {
+  name: "topic",
+  max: TOPIC_QUOTA_MAX,
+  windowSec: 10 * 60,
+  message: `Batas ${TOPIC_QUOTA_MAX} buat/ubah kategori per 10 menit tercapai. Coba lagi nanti.`,
+};
+
+const quotaKey = (q: Quota, userId: number, now: number): string =>
+  `rl:${q.name}:${userId}:${Math.floor(now / 1000 / q.windowSec)}`;
+
+export const resendQuotaKey = (userId: number, now = Date.now()) =>
+  quotaKey(RESEND_QUOTA, userId, now);
+export const topicQuotaKey = (userId: number, now = Date.now()) =>
+  quotaKey(TOPIC_QUOTA, userId, now);
+
+const rateLimited = (q: Quota): ServiceResult<never> => ({
+  ok: false,
+  error: { code: "RATE_LIMITED", message: q.message },
+});
+
+// Reserves `count` units of the user's quota; a request that would exceed it reserves nothing.
+// Fails closed: if Redis is unreachable the error propagates and nothing is sent.
+async function reserveQuota(q: Quota, userId: number, count: number): Promise<boolean> {
+  const key = quotaKey(q, userId, Date.now());
+  const used = await redis.incrby(key, count);
+  if (used === count) await redis.expire(key, q.windowSec);
+  if (used <= q.max) return true;
+  await redis.decrby(key, count);
+  return false;
+}
+
 // ─── Resend ───────────────────────────────────────────────────────────────────
 
 export async function resendFile(
@@ -185,6 +237,7 @@ export async function resendFile(
   if (!row.storageChatId || !row.storageMessageId) {
     return { ok: false, error: { code: "NOT_FOUND", message: "storage ref belum ada" } };
   }
+  if (!(await reserveQuota(RESEND_QUOTA, toChatId, 1))) return rateLimited(RESEND_QUOTA);
 
   try {
     const sent = await copyMessage(toChatId, Number(row.storageChatId), row.storageMessageId);
@@ -217,6 +270,9 @@ export async function resendFiles(
     byChat.set(chat, [...(byChat.get(chat) ?? []), row.storageMessageId]);
   }
   const located = [...byChat.values()].reduce((n, list) => n + list.length, 0);
+  if (located > 0 && !(await reserveQuota(RESEND_QUOTA, toChatId, located))) {
+    return rateLimited(RESEND_QUOTA);
+  }
 
   let sent = 0;
   const errors: string[] = [];
@@ -328,6 +384,13 @@ export async function createCategoryTopic(
   }
 }
 
+// The storage-group topic of a category. In the storage group's own namespace a topic it was
+// made from lives in the storage group too.
+function storageTopicOf(row: CategoryRow): number | null {
+  if (row.threadId) return row.threadId;
+  return row.userId === storageChatId() ? row.sourceThreadId : null;
+}
+
 async function renameCategoryTopic(threadId: number | null, name: string): Promise<void> {
   const groupId = storageChatId();
   if (!groupId || !threadId) return;
@@ -342,25 +405,23 @@ async function renameCategoryTopic(threadId: number | null, name: string): Promi
 // For callers that renamed a category directly (the bot's manage flow) and need the topic to follow.
 export async function syncCategoryTopicName(categoryId: string, name: string): Promise<void> {
   const row = await getCategoryById(categoryId);
-  if (row) await renameCategoryTopic(row.threadId, name);
+  if (row) await renameCategoryTopic(storageTopicOf(row), name);
 }
 
-// The other direction: a topic renamed by hand in Telegram renames its categories. In another
-// group only that group's own categories (namespaced by chat id) use its thread ids. A name already
-// taken in a namespace is skipped.
+// The other direction: a topic renamed by hand in Telegram renames its categories. A storage-group
+// topic renames the categories filed into it, of any namespace; a topic in another group renames
+// only that group's categories made from it. A name already taken in a namespace is skipped.
 export async function renameCategoriesForTopic(
   chatId: number,
   threadId: number,
   name: string,
 ): Promise<{ renamed: string[]; conflicts: string[] }> {
   const trimmed = name.trim();
-  const inStorage = chatId === storageChatId();
-  // Another group's categories (negative namespace) can carry thread ids of *that* group's topics,
-  // which may collide with storage-group ids, so a storage-group edit only touches the storage
-  // namespace itself and private users (positive ids), whose topics only ever live there.
-  const rows = (await getCategoriesByThread(threadId, inStorage ? undefined : chatId)).filter(
-    (row) => !inStorage || row.userId === chatId || row.userId > 0,
-  );
+  const storage = storageChatId();
+  const rows =
+    chatId === storage
+      ? await getCategoriesByStorageTopic(threadId, storage)
+      : await getCategoriesBySourceTopic(chatId, threadId);
   const renamed: string[] = [];
   const conflicts: string[] = [];
   for (const row of rows) {
@@ -382,6 +443,9 @@ export async function createCategoryWithTopic(
   name: string,
 ): Promise<ServiceResult<{ id: string; threadId: number | null; topic: TopicStatus }>> {
   const trimmed = name.trim();
+  if (storageChatId() && !(await reserveQuota(TOPIC_QUOTA, userId, 1))) {
+    return rateLimited(TOPIC_QUOTA);
+  }
   const result = await createCategory(userId, trimmed);
   if (!result.ok) return result;
   if (!storageChatId()) {
@@ -407,14 +471,14 @@ export async function getOrCreateCategoryByThread(
   threadId: number,
   topicName: string,
 ): Promise<{ id: string; name: string }> {
-  const existing = await getCategoryByThreadId(userId, threadId);
+  const existing = await getCategoryBySourceThread(userId, threadId, userId === storageChatId());
   if (existing) {
     return {
       id: existing.id,
       name: existing.name,
     };
   }
-  return upsertCategoryForThread(userId, topicName, threadId);
+  return upsertCategoryForSourceThread(userId, topicName, threadId);
 }
 
 export async function updateCategory(
@@ -426,13 +490,18 @@ export async function updateCategory(
   if (!row) {
     return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
   }
+  const topic = storageTopicOf(row);
+  const renamesTopic = topic !== null && storageChatId() !== null;
+  if (renamesTopic && !(await reserveQuota(TOPIC_QUOTA, userId, 1))) {
+    return rateLimited(TOPIC_QUOTA);
+  }
   try {
     await renameCategory(id, name.trim());
   } catch (err) {
     if (pgErrorCode(err) !== PG_UNIQUE_VIOLATION) throw err;
     return { ok: false, error: { code: "CONFLICT", message: "nama kategori sudah dipakai" } };
   }
-  await renameCategoryTopic(row.threadId, name.trim());
+  await renameCategoryTopic(topic, name.trim());
 
   return {
     ok: true,

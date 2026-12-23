@@ -11,6 +11,11 @@ import type { FileInfo } from '$lib/api/types';
 
 export const PAGE_SIZE = 30;
 
+/** The server's per-user resend quota message (429) is shown as is; anything else gets `fallback`. */
+export function resendErrorMessage(err: unknown, fallback: string): string {
+	return err instanceof ApiError && err.code === 'RATE_LIMITED' ? err.message : fallback;
+}
+
 /** Fetches one page of files starting at `offset`. */
 export type PageFetcher = (offset: number, limit: number) => Promise<FilePage>;
 
@@ -136,8 +141,8 @@ export class FileList {
 					? `${r.sent} dari ${r.requested} file dikirim ke Telegram; ${skipped} tidak bisa dikirim.`
 					: `${r.sent} file dikirim ke Telegram.`;
 			this.stopSelecting();
-		} catch {
-			this.error = 'Gagal mengirim file ke Telegram. Coba lagi.';
+		} catch (err) {
+			this.error = resendErrorMessage(err, 'Gagal mengirim file ke Telegram. Coba lagi.');
 		} finally {
 			this.sending = false;
 		}
@@ -167,10 +172,12 @@ export class FileList {
 			await resendFile(file.id);
 			this.notice = `"${file.fileName}" dikirim ulang ke Telegram.`;
 		} catch (err) {
-			this.error =
+			this.error = resendErrorMessage(
+				err,
 				err instanceof ApiError && err.code === 'TELEGRAM_ERROR'
 					? 'Gagal mengirim ulang ke Telegram. Coba lagi.'
-					: 'Gagal mengirim ulang file.';
+					: 'Gagal mengirim ulang file.'
+			);
 		}
 	};
 

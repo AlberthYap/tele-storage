@@ -21,6 +21,7 @@ export type ServiceError =
   | { code: "NOT_FOUND"; message: string }
   | { code: "TELEGRAM_ERROR"; message: string }
   | { code: "CONFLICT"; message: string }
+  | { code: "RATE_LIMITED"; message: string }
   | { code: "INTERNAL"; message: string };
 
 export type ServiceResult<T> = { ok: true; value: T } | { ok: false; error: ServiceError };

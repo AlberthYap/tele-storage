@@ -26,6 +26,7 @@
 	import { loadThumbnail, peekThumbnail } from '$lib/thumbnail-cache';
 	import { previewDataUrl } from '$lib/preview';
 	import { accentFor } from '$lib/colors';
+	import { resendErrorMessage } from '$lib/file-list.svelte';
 	import type { FileDetail } from '$lib/api/types';
 
 	const TYPE_LABEL: Record<string, string> = {
@@ -134,8 +135,8 @@
 		try {
 			await resendFile(file.id);
 			notice = `"${file.fileName}" dikirim ulang ke Telegram.`;
-		} catch {
-			error = 'Gagal mengirim ulang ke Telegram. Coba lagi.';
+		} catch (err) {
+			error = resendErrorMessage(err, 'Gagal mengirim ulang ke Telegram. Coba lagi.');
 		} finally {
 			resending = false;
 		}

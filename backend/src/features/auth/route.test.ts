@@ -1,7 +1,7 @@
-import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
 import { app } from "../../app";
 import { issueLoginCode } from "./service";
-import { cleanupAuthKeysForUser, cleanupLoginAttemptCounter } from "./test-helpers";
+import { allowTestUsers, cleanupAuthKeysForUser, cleanupLoginAttemptCounter } from "./test-helpers";
 
 // Clearly-fake userId so these tests never collide with real authorized users.
 const TEST_USER = 900000004;
@@ -22,6 +22,11 @@ async function getCode(): Promise<string> {
   return result.code;
 }
 
+let restoreAllowlist: () => void;
+beforeAll(() => {
+  restoreAllowlist = allowTestUsers(TEST_USER);
+});
+afterAll(() => restoreAllowlist());
 beforeEach(cleanupLoginAttemptCounter);
 afterEach(() => cleanupAuthKeysForUser(TEST_USER));
 

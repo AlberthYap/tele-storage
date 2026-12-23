@@ -1,12 +1,15 @@
-import { describe, test, expect, beforeAll, beforeEach, afterEach } from "bun:test";
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
 import { issueLoginCode, login, refresh, logout, verifyAccessToken } from "./service";
-import { cleanupAuthKeysForUser, cleanupLoginAttemptCounter } from "./test-helpers";
+import { allowTestUsers, cleanupAuthKeysForUser, cleanupLoginAttemptCounter } from "./test-helpers";
 
 const TEST_USER = 900000002;
 
+let restoreAllowlist: () => void;
 beforeAll(() => {
   process.env.JWT_SECRET ??= "test-secret-for-auth-service-tests";
+  restoreAllowlist = allowTestUsers(TEST_USER);
 });
+afterAll(() => restoreAllowlist());
 
 // login() shares a global (non-per-user) rate-limit counter with session.test.ts's own test of
 // that limiter — clear it so this file's logins aren't flaky depending on run order/timing.
@@ -69,5 +72,37 @@ describe("auth/service login → refresh → logout", () => {
 
   test("verifyAccessToken rejects garbage input", async () => {
     expect(await verifyAccessToken("not-a-real-token")).toBeNull();
+  });
+});
+
+describe("auth/service allowlist revocation", () => {
+  test("a chat removed from AUTHORIZED_CHAT_IDS loses access and cannot refresh", async () => {
+    const code = await getCode();
+    const tokens = await login(code);
+    if (!tokens || tokens === "RATE_LIMITED") throw new Error("login failed");
+    expect(await verifyAccessToken(tokens.accessToken)).toBe(TEST_USER);
+
+    const saved = process.env.AUTHORIZED_CHAT_IDS;
+    process.env.AUTHORIZED_CHAT_IDS = (saved ?? "")
+      .split(",")
+      .filter((id) => id.trim() !== String(TEST_USER))
+      .join(",");
+    try {
+      expect(await verifyAccessToken(tokens.accessToken)).toBeNull();
+      expect(await refresh(tokens.refreshToken)).toBeNull();
+    } finally {
+      process.env.AUTHORIZED_CHAT_IDS = saved;
+    }
+  });
+
+  test("login refuses a code whose user is not on the allowlist", async () => {
+    const code = await getCode();
+    const saved = process.env.AUTHORIZED_CHAT_IDS;
+    process.env.AUTHORIZED_CHAT_IDS = "";
+    try {
+      expect(await login(code)).toBeNull();
+    } finally {
+      process.env.AUTHORIZED_CHAT_IDS = saved;
+    }
   });
 });

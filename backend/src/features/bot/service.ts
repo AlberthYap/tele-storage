@@ -12,7 +12,7 @@ import {
   getFileByUniqueId,
   toggleFavorite,
   searchFiles,
-  getCategoryById,
+  getCategoryByIdForUser,
   renameCategory,
   deleteCategory,
   countFilesByCategory,
@@ -82,12 +82,7 @@ const STORAGE_CHAT_ID = () => Number(process.env.STORAGE_CHAT_ID!);
 const esc = (s: string): string =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export const isAuthorized = (chatId: number): boolean =>
-  (process.env.AUTHORIZED_CHAT_IDS ?? "")
-    .split(",")
-    .map((s) => Number(s.trim()))
-    .filter(Boolean)
-    .includes(chatId);
+export { isAuthorized } from "../../lib/authorized";
 
 // Groups use chatId as the user namespace so all members share the same categories/files.
 const getDbUserId = (chatId: number, fromId: number, isGroup: boolean): number =>
@@ -440,10 +435,16 @@ async function handleCategoryStep(chatId: number, session: UploadSession, data: 
     return;
   }
 
+  // Callback data is client-controlled: only accept a category of this upload's own namespace.
   const categoryId = data.slice(CB.CAT_PREFIX.length);
   const allCategories = await listCategories(session.userId);
-  session.categoryId = categoryId;
-  session.categoryName = allCategories.find((c) => c.id === categoryId)?.name ?? categoryId;
+  const category = allCategories.find((c) => c.id === categoryId);
+  if (!category) {
+    await sendMessage(chatId, "⚠️ Kategori tidak ditemukan. Pilih lagi.", tOpts);
+    return;
+  }
+  session.categoryId = category.id;
+  session.categoryName = category.name;
   session.step = UploadStep.AwaitingTags;
 
   const userTags = await listTags(session.userId);
@@ -481,12 +482,13 @@ async function handleTagStep(chatId: number, session: UploadSession, data: strin
 
   // toggle tag selection; edit keyboard in-place to avoid flooding chat
   const tagId = data.slice(CB.TAG_PREFIX.length);
+  const userTags = await listTags(session.userId);
   const idx = session.tagIds.indexOf(tagId);
   if (idx >= 0) session.tagIds.splice(idx, 1);
-  else session.tagIds.push(tagId);
+  else if (userTags.some((t) => t.id === tagId)) session.tagIds.push(tagId);
+  else return; // forged callback data: a tag of another namespace (or a deleted one)
   await setSession(chatId, session);
 
-  const userTags = await listTags(session.userId);
   if (session.keyboardMessageId) {
     await editMessageText(
       chatId,
@@ -922,8 +924,15 @@ async function saveAll(chatId: number, session: UploadSession) {
   const storageChatId = STORAGE_CHAT_ID();
 
   // Look up the category's forum topic threadId so files land in the right topic in storage group.
-  const category = await getCategoryById(categoryId);
-  const storageThreadId = category?.threadId ?? null;
+  // Scoped to the upload's namespace, so a forged category id can't route files into (or attach
+  // them to) another user's category.
+  const category = await getCategoryByIdForUser(categoryId, session.userId);
+  if (!category) {
+    await editMessageText(chatId, progressMsgId, "⚠️ Kategori tidak ditemukan. Upload dibatalkan.");
+    await clearSession(chatId);
+    return;
+  }
+  const storageThreadId = category.threadId ?? null;
 
   // Paced + per-file error isolation: one flood-wait or failure doesn't abort the whole batch.
   const { succeeded, failed } = await runPaced(

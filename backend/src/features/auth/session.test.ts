@@ -4,6 +4,7 @@ import {
   createLoginCode,
   consumeLoginCode,
   registerLoginAttempt,
+  registerLoginFailure,
   trackRefreshJti,
   consumeRefreshJti,
   revokeRefreshJti,
@@ -102,6 +103,18 @@ describe("auth/session login attempt rate limit", () => {
     for (let i = 0; i < 12; i++) await registerLoginAttempt("203.0.113.1");
     expect(await registerLoginAttempt("203.0.113.1")).toBe(false);
     expect(await registerLoginAttempt("198.51.100.7")).toBe(true);
+  });
+
+  test("a flood of rejected attempts from one client does not trip the global ceiling", async () => {
+    await cleanupTestKeys();
+    for (let i = 0; i < 150; i++) await registerLoginAttempt("203.0.113.9");
+    expect(await registerLoginAttempt("198.51.100.8")).toBe(true);
+  });
+
+  test("the global ceiling counts failed guesses and then blocks every client", async () => {
+    await cleanupTestKeys();
+    for (let i = 0; i < 100; i++) await registerLoginFailure();
+    expect(await registerLoginAttempt("198.51.100.9")).toBe(false);
   });
 });
 

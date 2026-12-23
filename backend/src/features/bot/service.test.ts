@@ -6,6 +6,7 @@ import { categories, files } from "../files/schema";
 import { cleanupAuthKeysForUser } from "../auth/test-helpers";
 import { handleCallbackQuery, handleFile, handleText } from "./service";
 import { claimUpdate } from "./queries";
+import { app } from "../../app";
 import { seenUpdates } from "./schema";
 import { inArray } from "drizzle-orm";
 import {
@@ -256,5 +257,121 @@ describe("bot — webhook redelivery", () => {
 
     const raced = await Promise.all(Array.from({ length: 5 }, () => claimUpdate(ids[1]!)));
     expect(raced.filter(Boolean)).toHaveLength(1);
+  });
+});
+
+describe("bot — topic renamed in Telegram", () => {
+  const OTHER_USER = 900000011;
+  const updateIds = [990000101, 990000102, 990000103, 990000104];
+  const saved = {
+    secret: process.env.WEBHOOK_SECRET,
+    authorized: process.env.AUTHORIZED_CHAT_IDS,
+    storage: process.env.STORAGE_CHAT_ID,
+  };
+  let nextUpdate = 0;
+
+  beforeEach(() => {
+    nextUpdate = 0;
+    process.env.WEBHOOK_SECRET = "test-secret";
+    process.env.AUTHORIZED_CHAT_IDS = String(GROUP_CHAT);
+    process.env.STORAGE_CHAT_ID = String(GROUP_CHAT);
+  });
+
+  afterEach(async () => {
+    process.env.WEBHOOK_SECRET = saved.secret;
+    process.env.AUTHORIZED_CHAT_IDS = saved.authorized;
+    process.env.STORAGE_CHAT_ID = saved.storage;
+    await db.delete(seenUpdates).where(inArray(seenUpdates.updateId, updateIds));
+    await db.delete(categories).where(inArray(categories.userId, [GROUP_CHAT, OTHER_USER]));
+  });
+
+  function topicEdited(threadId: number, edited: Record<string, unknown>) {
+    return app.handle(
+      new Request("http://localhost/bot/webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-telegram-bot-api-secret-token": "test-secret",
+        },
+        body: JSON.stringify({
+          update_id: updateIds[nextUpdate++],
+          message: {
+            message_id: 5,
+            message_thread_id: threadId,
+            chat: { id: GROUP_CHAT, type: "supergroup" },
+            from: { id: OTHER_USER },
+            forum_topic_edited: edited,
+          },
+        }),
+      }),
+    );
+  }
+
+  async function nameOf(id: string) {
+    const [row] = await db.select().from(categories).where(eq(categories.id, id));
+    return row!.name;
+  }
+
+  test("renames every category linked to the storage-group topic, in any namespace", async () => {
+    const [mine] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Lama", threadId: 501 })
+      .returning();
+    const [web] = await db
+      .insert(categories)
+      .values({ userId: OTHER_USER, name: "Lama Web", threadId: 501 })
+      .returning();
+    const [untouched] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Lain", threadId: 502 })
+      .returning();
+
+    const res = await topicEdited(501, { name: "Baru" });
+    expect(res.status).toBe(200);
+    expect(await nameOf(mine!.id)).toBe("Baru");
+    expect(await nameOf(web!.id)).toBe("Baru");
+    expect(await nameOf(untouched!.id)).toBe("Lain");
+    expect(tgCalls).toEqual([]);
+  });
+
+  test("icon-only edits change nothing", async () => {
+    const [cat] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Ikon", threadId: 503 })
+      .returning();
+    await topicEdited(503, { icon_custom_emoji_id: "123" });
+    expect(await nameOf(cat!.id)).toBe("Ikon");
+  });
+
+  test("a name already used in the namespace is skipped with a warning in the topic", async () => {
+    const [cat] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Satu", threadId: 504 })
+      .returning();
+    await db.insert(categories).values({ userId: GROUP_CHAT, name: "Dua" });
+
+    await topicEdited(504, { name: "Dua" });
+    expect(await nameOf(cat!.id)).toBe("Satu");
+    expect(tgCalls).toHaveLength(1);
+    expect(tgCalls[0]).toMatchObject({
+      method: "sendMessage",
+      body: { chat_id: GROUP_CHAT, message_thread_id: 504 },
+    });
+  });
+
+  test("outside the storage group only that group's own categories follow", async () => {
+    process.env.STORAGE_CHAT_ID = "-1009999";
+    const [own] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Grup", threadId: 505 })
+      .returning();
+    const [other] = await db
+      .insert(categories)
+      .values({ userId: OTHER_USER, name: "Orang Lain", threadId: 505 })
+      .returning();
+
+    await topicEdited(505, { name: "Grup Baru" });
+    expect(await nameOf(own!.id)).toBe("Grup Baru");
+    expect(await nameOf(other!.id)).toBe("Orang Lain");
   });
 });

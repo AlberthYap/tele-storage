@@ -9,6 +9,7 @@ export {
   getOrCreateTagByName,
   createCategoryTopic,
   syncCategoryTopicName,
+  renameCategoriesForTopic,
 } from "./service";
 export {
   getFileByUniqueId,

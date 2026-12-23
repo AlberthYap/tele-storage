@@ -27,6 +27,7 @@ import {
   getStats,
   updateCategoryThreadId,
   getCategoryById,
+  getCategoriesByThread,
 } from "./queries";
 import { copyMessage, downloadFile, createForumTopic, editForumTopic } from "../../lib/telegram";
 import { logger } from "../../lib/logger";
@@ -285,6 +286,34 @@ async function renameCategoryTopic(threadId: number | null, name: string): Promi
 export async function syncCategoryTopicName(categoryId: string, name: string): Promise<void> {
   const row = await getCategoryById(categoryId);
   if (row) await renameCategoryTopic(row.threadId, name);
+}
+
+// The other direction: a topic renamed by hand in Telegram renames its categories. Topics in the
+// storage group can belong to any namespace; in another group only that group's own categories
+// (namespaced by chat id) use its thread ids. A name already taken in a namespace is skipped.
+export async function renameCategoriesForTopic(
+  chatId: number,
+  threadId: number,
+  name: string,
+): Promise<{ renamed: string[]; conflicts: string[] }> {
+  const trimmed = name.trim();
+  const rows = await getCategoriesByThread(
+    threadId,
+    chatId === storageChatId() ? undefined : chatId,
+  );
+  const renamed: string[] = [];
+  const conflicts: string[] = [];
+  for (const row of rows) {
+    if (!trimmed || row.name === trimmed) continue;
+    try {
+      await renameCategory(row.id, trimmed);
+      renamed.push(row.id);
+    } catch (err) {
+      if (pgErrorCode(err) !== PG_UNIQUE_VIOLATION) throw err;
+      conflicts.push(row.id);
+    }
+  }
+  return { renamed, conflicts };
 }
 
 // Creates a category together with its forum topic — the web counterpart of the bot's /newcategory.

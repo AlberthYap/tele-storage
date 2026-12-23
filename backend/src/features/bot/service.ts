@@ -8,6 +8,7 @@ import {
   getOrCreateTagByName,
   createCategoryTopic,
   syncCategoryTopicName,
+  renameCategoriesForTopic,
   getFileByUniqueId,
   toggleFavorite,
   searchFiles,
@@ -813,6 +814,20 @@ export async function handleText(
         "• Duplikat dilewati otomatis dan dilaporkan di akhir",
       ].join("\n"),
       { parse_mode: "Markdown", ...tOpts },
+    );
+  }
+}
+
+// A forum topic renamed in Telegram renames its linked category, so the web and bot stay in step.
+// Our own editForumTopic calls echo back here too; those are no-ops since the name already matches.
+export async function handleTopicEdited(chatId: number, threadId: number, name: string) {
+  const { renamed, conflicts } = await renameCategoriesForTopic(chatId, threadId, name);
+  if (renamed.length) logger.info({ chatId, threadId, name }, "category renamed from topic");
+  if (conflicts.length) {
+    await sendMessage(
+      chatId,
+      `⚠️ Topic diganti jadi "${name}", tapi nama kategori tidak ikut berubah karena "${name}" sudah dipakai kategori lain.`,
+      { message_thread_id: threadId },
     );
   }
 }

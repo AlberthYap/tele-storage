@@ -1,6 +1,12 @@
 import { Elysia, t } from "elysia";
 import { claimUpdate } from "./queries";
-import { handleFile, handleCallbackQuery, handleText, isAuthorized } from "./service";
+import {
+  handleFile,
+  handleCallbackQuery,
+  handleText,
+  handleTopicEdited,
+  isAuthorized,
+} from "./service";
 import { logger } from "../../lib/logger";
 
 // Only the fields this webhook reads. The body stays unvalidated at runtime (Telegram adds fields
@@ -16,6 +22,7 @@ type TgMessage = Record<string, unknown> & {
   photo?: unknown;
   video?: unknown;
   audio?: unknown;
+  forum_topic_edited?: { name?: string; icon_custom_emoji_id?: string };
 };
 type TgUpdate = {
   update_id?: number;
@@ -75,6 +82,13 @@ export const botWebhook = new Elysia().post(
 
       if (msg.document || msg.photo || msg.video || msg.audio) {
         await handleFile(chatId, userId, msg, isGroup);
+        return { ok: true };
+      }
+
+      // Service message: topic renamed (or only its icon changed, which carries no name).
+      const editedName = msg.forum_topic_edited?.name;
+      if (editedName && msg.message_thread_id) {
+        await handleTopicEdited(chatId, msg.message_thread_id, editedName);
         return { ok: true };
       }
 

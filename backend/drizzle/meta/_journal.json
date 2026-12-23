@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1795228397671,
+      "tag": "0000_petite_loa",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797937486041,
+      "tag": "0001_files_thumb_and_per_user_dedupe",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798013598693,
+      "tag": "0002_files_preview",
+      "breakpoints": true
+    }
+  ]
+}

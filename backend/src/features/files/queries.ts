@@ -55,6 +55,19 @@ export async function getCategoryByThreadId(
   return rows[0];
 }
 
+// Categories linked to a forum topic. Without userId it spans every namespace, since topics in
+// the storage group are created for categories of any user or group.
+export async function getCategoriesByThread(
+  threadId: number,
+  userId?: number,
+): Promise<CategoryRow[]> {
+  const byThread = eq(categories.threadId, threadId);
+  return db
+    .select()
+    .from(categories)
+    .where(userId === undefined ? byThread : and(byThread, eq(categories.userId, userId)));
+}
+
 export async function getCategoryById(id: string): Promise<CategoryRow | undefined> {
   const rows = await db.select().from(categories).where(eq(categories.id, id));
   return rows[0];

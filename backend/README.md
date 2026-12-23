@@ -55,7 +55,15 @@ bun run dev
 bun run db:generate   # generate migration files from schema
 bun run db:migrate    # apply migrations
 bun run db:push       # push schema directly (dev only)
+bun run db:baseline   # one-time: adopt a push-managed DB into the migration journal
 ```
+
+Migration files in `drizzle/` are committed. After a schema change run `db:generate`, commit
+the new file, then deploy with `db:migrate`.
+
+A database set up with `db:push` has no migration journal, so `db:migrate` would replay
+`0000` and fail. Run `db:baseline` once first: it records the migrations the schema already
+has, and `db:migrate` then applies only the rest. It does nothing once the journal has rows.
 
 ## Bot commands
 

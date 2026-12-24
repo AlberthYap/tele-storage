@@ -7,8 +7,12 @@ export async function cleanupAuthKeysForUser(userId: number): Promise<void> {
   const refreshKeys = await redis.keys("auth:refresh:*");
   const valueMatched: string[] = [];
   for (const key of [...codeKeys, ...refreshKeys]) {
-    const val = await redis.get(key);
-    if (val === String(userId)) valueMatched.push(key);
+    const val = (await redis.get(key)) ?? "";
+    // Code values are "<userId>" or "<userId>:<memberId>"; refresh values are JSON {"u":userId,...}.
+    const owner = val.startsWith("{")
+      ? String((JSON.parse(val) as { u: number }).u)
+      : val.split(":")[0];
+    if (owner === String(userId)) valueMatched.push(key);
   }
   const direct = await redis.keys(`auth:*${userId}*`); // login_code_by_user, cooldown
   const all = [...new Set([...valueMatched, ...direct])];

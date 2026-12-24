@@ -11,7 +11,14 @@ import {
 import { eq } from "drizzle-orm";
 import { app } from "../../app";
 import { redis } from "../../lib/redis";
-import { RESEND_QUOTA_MAX, TOPIC_QUOTA_MAX, resendQuotaKey, topicQuotaKey } from "./service";
+import {
+  RESEND_QUOTA_MAX,
+  THUMB_QUOTA_MAX,
+  TOPIC_QUOTA_MAX,
+  resendQuotaKey,
+  thumbQuotaKey,
+  topicQuotaKey,
+} from "./service";
 import { db } from "../../shared/db";
 import { files, categories, tags } from "./schema";
 import { insertFile } from "./queries";
@@ -391,11 +398,24 @@ describe("thumbnail", () => {
   const originalFetch = globalThis.fetch;
   // downloadFile caches Telegram file paths in Redis; start every test from a cold cache.
   beforeEach(async () => {
-    await redis.del("tg:file_path:small-fid");
+    await redis.del("tg:file_path:small-fid", thumbQuotaKey(TEST_USER));
   });
   afterEach(async () => {
     globalThis.fetch = originalFetch;
-    await redis.del("tg:file_path:small-fid");
+    await redis.del("tg:file_path:small-fid", thumbQuotaKey(TEST_USER));
+  });
+
+  test("429 once the per-user thumbnail quota is spent, without calling Telegram", async () => {
+    const id = await insertFile(fileArgs({ thumbFileId: "small-fid" }));
+    await redis.set(thumbQuotaKey(TEST_USER), String(THUMB_QUOTA_MAX), "EX", 60);
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return new Response("img");
+    }) as unknown as typeof fetch;
+    const res = await authedReq("GET", `/files/${id}/thumbnail`, accessToken);
+    expect(res.status).toBe(429);
+    expect(calls).toBe(0);
   });
 
   test("serves the small preview size, not the full-resolution photo", async () => {

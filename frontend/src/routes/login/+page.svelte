@@ -11,7 +11,7 @@
 	import OtpInput from '$lib/components/app/otp-input.svelte';
 	import { theme } from '$lib/theme.svelte';
 
-	const CODE_LENGTH = 6;
+	const CODE_LENGTH = 8;
 	// Optional: shows "@bot" and deep-links "Open Telegram" straight to the bot chat.
 	const botUsername = (import.meta.env.PUBLIC_TELEGRAM_BOT_USERNAME as string | undefined)
 		?.trim()
@@ -88,14 +88,14 @@
 					<code class="rounded-sm bg-secondary px-1.5 py-0.5 font-mono text-[13px] text-foreground">
 						/login
 					</code>
-					ke bot Telegram, lalu masukkan kode 6 digit yang dikirimkan.
+					ke bot Telegram, lalu masukkan kode 8 digit yang dikirimkan.
 				</p>
 			</div>
 		</header>
 
 		<form class="flex flex-col gap-6" onsubmit={handleSubmit}>
 			<fieldset class="flex flex-col gap-2">
-				<legend class="sr-only">Kode verifikasi 6 digit</legend>
+				<legend class="sr-only">Kode verifikasi 8 digit</legend>
 				<div class="flex items-center justify-between">
 					<span class="text-xs font-medium text-muted-foreground">Kode verifikasi</span>
 					{#if botUsername}

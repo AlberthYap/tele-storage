@@ -1,4 +1,4 @@
-import { eq, desc, sql, and, or, inArray, gte, lte, isNotNull } from "drizzle-orm";
+import { eq, ne, desc, sql, and, or, inArray, gte, lte, isNotNull } from "drizzle-orm";
 import { db } from "../../shared/db";
 import { files, categories, tags, fileTags } from "./schema";
 
@@ -80,6 +80,19 @@ export async function getCategoriesByStorageTopic(
         and(eq(categories.userId, storageChatId), eq(categories.sourceThreadId, threadId)),
       ),
     );
+}
+
+// Whether a category outside namespace `userId` is filed into storage topic `threadId`.
+export async function isStorageTopicOfAnotherNamespace(
+  threadId: number,
+  userId: number,
+): Promise<boolean> {
+  const rows = await db
+    .select({ id: categories.id })
+    .from(categories)
+    .where(and(eq(categories.threadId, threadId), ne(categories.userId, userId)))
+    .limit(1);
+  return rows.length > 0;
 }
 
 // Categories of group `userId` made from its own topic `threadId`.

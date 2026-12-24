@@ -16,8 +16,9 @@ export async function signToken(
   type: TokenType,
   expiresIn: string,
   jti?: string,
+  family?: string,
 ): Promise<string> {
-  let jwt = new SignJWT({ sub: String(userId), type })
+  let jwt = new SignJWT({ sub: String(userId), type, ...(family ? { fam: family } : {}) })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime(expiresIn);
@@ -28,8 +29,9 @@ export async function signToken(
 export async function verifyToken(
   token: string,
   expectedType: TokenType,
-): Promise<{ userId: number; jti: string | undefined }> {
+): Promise<{ userId: number; jti: string | undefined; family: string | undefined }> {
   const { payload } = await jwtVerify(token, secretKey());
   if (payload.type !== expectedType) throw new Error("unexpected token type");
-  return { userId: Number(payload.sub), jti: payload.jti };
+  const family = typeof payload.fam === "string" ? payload.fam : undefined;
+  return { userId: Number(payload.sub), jti: payload.jti, family };
 }

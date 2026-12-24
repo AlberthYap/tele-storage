@@ -81,3 +81,33 @@ describe("lib/telegram call() retry/backoff", () => {
     expect(attempts).toBe(1);
   });
 });
+
+describe("lib/telegram keeps the bot token out of errors", () => {
+  test("a network failure is rethrown without the token-bearing URL", async () => {
+    process.env.BOT_TOKEN = "123456:SECRET-token_value";
+    globalThis.fetch = (async (url: string | URL) => {
+      const err = new Error(`Unable to connect. Is the computer able to access the url? ${url}`);
+      Object.assign(err, { code: "ConnectionRefused", path: String(url) });
+      throw err;
+    }) as unknown as typeof fetch;
+    const { sendMessage } = await import("./telegram");
+    const caught = (await sendMessage(1, "x").catch((e: unknown) => e)) as Error;
+    expect(caught.message).toBe("Telegram sendMessage request failed (ConnectionRefused)");
+    expect(
+      JSON.stringify({ ...caught, message: caught.message, stack: caught.stack }),
+    ).not.toContain("SECRET");
+  });
+
+  test("the log serializer redacts a bot token in any error field", async () => {
+    const { errSerializer } = await import("./logger");
+    const err = Object.assign(
+      new Error("GET https://api.telegram.org/bot123456:SECRET-x/getFile"),
+      {
+        path: "/bot123456:SECRET-x/getFile",
+      },
+    );
+    const out = JSON.stringify(errSerializer(err));
+    expect(out).not.toContain("SECRET");
+    expect(out).toContain("bot<redacted>");
+  });
+});

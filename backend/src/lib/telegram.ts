@@ -16,6 +16,20 @@ function BOT_TOKEN() {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+// Every Telegram URL embeds BOT_TOKEN. A runtime fetch error can carry the request URL (in its
+// message or a property such as `path`), and errors are logged whole, so rethrow network failures
+// as a fresh error that holds only the label and the error code.
+async function tgFetch(url: string, label: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    throw new Error(
+      `Telegram ${label} request failed${typeof code === "string" ? ` (${code})` : ""}`,
+    );
+  }
+}
+
 const MAX_ATTEMPTS = 4;
 
 // Honors Telegram's `retry_after` (authoritative flood-wait duration) on 429, retrying up to
@@ -23,7 +37,7 @@ const MAX_ATTEMPTS = 4;
 // backs off instead of hammering the API again immediately.
 async function call<T = unknown>(method: string, body: Record<string, unknown>): Promise<T> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN()}/${method}`, {
+    const res = await tgFetch(`https://api.telegram.org/bot${BOT_TOKEN()}/${method}`, method, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -61,6 +75,16 @@ async function call<T = unknown>(method: string, body: Record<string, unknown>):
 
 export async function getMe() {
   return call<{ id: number; username: string }>("getMe", {});
+}
+
+// Whether a Telegram user is currently in a group (left/kicked users and non-members are not).
+export async function isChatMember(chatId: number, userId: number): Promise<boolean> {
+  const member = await call<{ status: string; is_member?: boolean }>("getChatMember", {
+    chat_id: chatId,
+    user_id: userId,
+  });
+  if (member.status === "restricted") return member.is_member === true;
+  return ["creator", "administrator", "member"].includes(member.status);
 }
 
 export async function getFile(fileId: string): Promise<{ file_path?: string }> {
@@ -112,7 +136,7 @@ export async function downloadFile(
 ): Promise<Response> {
   const cached = cache ? await cachedFilePath(fileId) : null;
   if (cached) {
-    const res = await fetch(fileUrl(cached));
+    const res = await tgFetch(fileUrl(cached), "file download");
     if (res.ok) return res;
     // The link expired early (or the file moved): forget it and resolve a fresh one below.
     await res.body?.cancel();
@@ -121,7 +145,7 @@ export async function downloadFile(
 
   const { file_path } = await getFile(fileId);
   if (!file_path) throw new Error(`getFile returned no file_path for ${fileId}`);
-  const res = await fetch(fileUrl(file_path));
+  const res = await tgFetch(fileUrl(file_path), "file download");
   if (!res.ok) throw new Error(`failed to download file: ${res.status}`);
   if (cache) await cacheFilePath(fileId, file_path);
   return res;

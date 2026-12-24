@@ -2,18 +2,16 @@ import {
   ingestFile,
   listCategories,
   listTags,
-  createCategory,
   createTag,
   getOrCreateCategoryByThread,
   getOrCreateTagByName,
-  createCategoryTopic,
-  syncCategoryTopicName,
+  createCategoryWithTopic,
+  updateCategory,
   renameCategoriesForTopic,
   getFileByUniqueId,
   toggleFavorite,
   searchFiles,
   getCategoryByIdForUser,
-  renameCategory,
   deleteCategory,
   countFilesByCategory,
   renameTag,
@@ -598,13 +596,13 @@ export async function handleText(
   const isCommand = text.startsWith("/");
 
   if (!isCommand && session?.step === UploadStep.AwaitingCategory) {
-    const result = await createCategory(session.userId, text);
+    // Same path as the web: per-user topic quota, then a best-effort forum topic in the storage
+    // group (a topic error is logged and doesn't block the upload).
+    const result = await createCategoryWithTopic(session.userId, text);
     if (!result.ok) {
       await sendMessage(chatId, `❌ ${result.error.message}`, tOpts);
       return;
     }
-    // Best-effort: create forum topic in storage group, errors are logged but don't block upload.
-    await createCategoryTopic(result.value.id, text);
     session.categoryId = result.value.id;
     session.categoryName = text;
     session.step = UploadStep.AwaitingTags;
@@ -765,7 +763,7 @@ export async function handleText(
 
   if (text === "/login") {
     const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
-    const result = await issueLoginCode(dbUserId);
+    const result = await issueLoginCode(dbUserId, userId);
     if ("cooldownSeconds" in result) {
       await sendMessage(
         chatId,
@@ -847,13 +845,13 @@ async function handleNewCategory(
   }
 
   const dbUserId = getDbUserId(chatId, userId, isGroupChat(chatId));
-  const result = await createCategory(dbUserId, name);
+  const result = await createCategoryWithTopic(dbUserId, name);
   if (!result.ok) {
     await sendMessage(chatId, `❌ ${result.error.message}`, tOpts);
     return;
   }
 
-  const threadId = await createCategoryTopic(result.value.id, name);
+  const { threadId } = result.value;
   if (threadId) {
     // Announce in the new topic, and always confirm to whoever ran the command — when it was
     // typed in a private chat, the storage-group post alone left the user with no reply.
@@ -1215,21 +1213,31 @@ async function handleManageRenameInput(
     await sendMessage(chatId, "Nama tidak boleh kosong.", tOpts);
     return;
   }
-  try {
-    if (isCategory) {
-      await renameCategory(session.selectedId!, newName);
-      await syncCategoryTopicName(session.selectedId!, newName);
-    } else await renameTag(session.selectedId!, newName);
-    if (session.listMessageId) {
-      await editMessageText(
-        chatId,
-        session.listMessageId,
-        `✅ "${session.selectedName}" diubah menjadi "${newName}".`,
-        {},
-      );
+  if (isCategory) {
+    // Same path as the web rename: ownership, per-user topic quota, then the topic follows.
+    const result = await updateCategory(session.selectedId!, session.userId, newName);
+    if (!result.ok) {
+      await sendMessage(chatId, `❌ ${result.error.message}`, tOpts);
+      if (result.error.code === "RATE_LIMITED") return; // keep the session: retry later
+      await clearManageSession(chatId);
+      return;
     }
-  } catch {
-    await sendMessage(chatId, `❌ Nama "${newName}" sudah dipakai.`, tOpts);
+  } else {
+    try {
+      await renameTag(session.selectedId!, newName);
+    } catch {
+      await sendMessage(chatId, `❌ Nama "${newName}" sudah dipakai.`, tOpts);
+      await clearManageSession(chatId);
+      return;
+    }
+  }
+  if (session.listMessageId) {
+    await editMessageText(
+      chatId,
+      session.listMessageId,
+      `✅ "${session.selectedName}" diubah menjadi "${newName}".`,
+      {},
+    );
   }
   await clearManageSession(chatId);
 }

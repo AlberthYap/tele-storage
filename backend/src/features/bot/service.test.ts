@@ -4,7 +4,7 @@ import { db } from "../../shared/db";
 import { redis } from "../../lib/redis";
 import { categories, files, tags } from "../files/schema";
 import { ingestFile } from "../files";
-import { topicQuotaKey, updateCategory } from "../files/service";
+import { TOPIC_QUOTA_MAX, topicQuotaKey, updateCategory } from "../files/service";
 import { cleanupAuthKeysForUser } from "../auth/test-helpers";
 import { handleCallbackQuery, handleFile, handleText } from "./service";
 import { claimUpdate } from "./queries";
@@ -529,6 +529,34 @@ describe("bot — group topic vs storage topic ids", () => {
     const result = await updateCategory(cat!.id, GROUP_CHAT, "Liburan 2");
     expect(result.ok).toBe(true);
     expect(tgCalls.filter((c) => c.method === "editForumTopic")).toEqual([]);
+  });
+
+  test("a storage-group category made in another namespace's topic cannot rename that topic", async () => {
+    process.env.STORAGE_CHAT_ID = String(GROUP_CHAT);
+    // PRIVATE_CHAT's category owns storage topic 999; a storage-group member posted into it.
+    const [victim] = await db
+      .insert(categories)
+      .values({ userId: PRIVATE_CHAT, name: "Milik Orang", threadId: 999 })
+      .returning();
+    const [mine] = await db
+      .insert(categories)
+      .values({ userId: GROUP_CHAT, name: "Ikut Numpang", sourceThreadId: 999 })
+      .returning();
+    const result = await updateCategory(mine!.id, GROUP_CHAT, "Diganti Penyusup");
+    expect(result.ok).toBe(true);
+    expect(tgCalls.filter((c) => c.method === "editForumTopic")).toEqual([]);
+    expect((await db.select().from(categories).where(eq(categories.id, victim!.id)))[0]!.name).toBe(
+      "Milik Orang",
+    );
+  });
+
+  test("/newcategory from the bot is held to the same topic quota as the web", async () => {
+    await redis.set(topicQuotaKey(GROUP_CHAT), String(TOPIC_QUOTA_MAX), "EX", 60);
+    await handleText(GROUP_CHAT, 900000009, "/newcategory Banjir", null);
+    expect(tgCalls.filter((c) => c.method === "createForumTopic")).toEqual([]);
+    const reply = tgCalls.find((c) => c.method === "sendMessage");
+    expect(String(reply?.body.text)).toContain("Batas");
+    expect(await db.select().from(categories).where(eq(categories.userId, GROUP_CHAT))).toEqual([]);
   });
 
   test("in the storage group's own namespace its source topic is the storage topic", async () => {

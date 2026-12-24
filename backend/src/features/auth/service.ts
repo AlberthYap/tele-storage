@@ -2,36 +2,59 @@ import {
   createLoginCode,
   consumeLoginCode,
   registerLoginAttempt,
-  registerLoginFailure,
+  releaseLoginAttempt,
   trackRefreshJti,
   consumeRefreshJti,
   revokeRefreshJti,
+  wasRecentlyRotated,
+  revokeRefreshFamily,
+  isRefreshFamilyRevoked,
   type CreateLoginCodeResult,
+  type RefreshSession,
 } from "./session";
 import { signToken, verifyToken } from "./jwt";
 import { isAuthorized } from "../../lib/authorized";
+import { isChatMember } from "../../lib/telegram";
+import { logger } from "../../lib/logger";
 
 const ACCESS_TTL = "15m";
 const REFRESH_TTL = "30d";
 
 export type TokenPair = { accessToken: string; refreshToken: string };
 
-export async function issueLoginCode(userId: number): Promise<CreateLoginCodeResult> {
-  return createLoginCode(userId);
+// In a group (negative chat id) pass the Telegram user who asked, so the session follows their
+// membership rather than living as long as the group stays on the allowlist.
+export async function issueLoginCode(
+  userId: number,
+  memberId: number | null = null,
+): Promise<CreateLoginCodeResult> {
+  return createLoginCode(userId, userId < 0 ? memberId : null);
 }
 
-async function issueTokenPair(userId: number): Promise<TokenPair> {
+async function issueTokenPair(session: RefreshSession): Promise<TokenPair> {
   const jti = crypto.randomUUID();
   const [accessToken, refreshToken] = await Promise.all([
-    signToken(userId, "access", ACCESS_TTL),
-    signToken(userId, "refresh", REFRESH_TTL, jti),
+    signToken(session.userId, "access", ACCESS_TTL),
+    signToken(session.userId, "refresh", REFRESH_TTL, jti, session.family),
   ]);
-  await trackRefreshJti(jti, userId);
+  await trackRefreshJti(jti, session);
 
   return {
     accessToken,
     refreshToken,
   };
+}
+
+// A group session stays valid only while the member who logged in is still in the group. Any
+// error (Telegram unreachable, user unknown) counts as "not a member": fail closed.
+async function memberStillInGroup(session: RefreshSession): Promise<boolean> {
+  if (session.userId >= 0 || session.memberId === null) return true;
+  try {
+    return await isChatMember(session.userId, session.memberId);
+  } catch (err) {
+    logger.warn({ err, chatId: session.userId }, "getChatMember failed; refusing refresh");
+    return false;
+  }
 }
 
 export async function login(
@@ -40,31 +63,39 @@ export async function login(
 ): Promise<TokenPair | "RATE_LIMITED" | null> {
   const allowed = await registerLoginAttempt(clientIp);
   if (!allowed) return "RATE_LIMITED";
-  const userId = await consumeLoginCode(code);
-  if (!userId) {
-    await registerLoginFailure();
-    return null;
-  }
-  if (!isAuthorized(userId)) return null;
+  const grant = await consumeLoginCode(code);
+  if (!grant) return null; // the slot registerLoginAttempt reserved stays counted as a failure
+  await releaseLoginAttempt();
+  if (!isAuthorized(grant.userId)) return null;
 
-  return issueTokenPair(userId);
+  return issueTokenPair({ ...grant, family: crypto.randomUUID() });
 }
 
 // Rotation: the presented refresh token is consumed (single-use) and a fresh pair is issued.
+// Presenting a token that was already rotated (outside a short grace for a parallel refresh from
+// another tab) means two parties hold the chain: revoke the whole family, so a stolen token can't
+// keep a session alive that outlives the owner's logout.
 export async function refresh(refreshToken: string): Promise<TokenPair | null> {
-  let payload: { userId: number; jti: string | undefined };
+  let payload: { userId: number; jti: string | undefined; family: string | undefined };
   try {
     payload = await verifyToken(refreshToken, "refresh");
   } catch {
     return null;
   }
   if (!payload.jti) return null;
-  const userId = await consumeRefreshJti(payload.jti);
-  if (!userId) return null; // already used or revoked
+  const session = await consumeRefreshJti(payload.jti);
+  if (!session) {
+    if (payload.family && !(await wasRecentlyRotated(payload.jti))) {
+      await revokeRefreshFamily(payload.family);
+    }
+    return null; // already used or revoked
+  }
+  if (await isRefreshFamilyRevoked(session.family)) return null;
   // A chat removed from AUTHORIZED_CHAT_IDS must not keep its session alive by rotating.
-  if (!isAuthorized(userId)) return null;
+  if (!isAuthorized(session.userId)) return null;
+  if (!(await memberStillInGroup(session))) return null;
 
-  return issueTokenPair(userId);
+  return issueTokenPair(session);
 }
 
 export async function logout(refreshToken: string): Promise<void> {

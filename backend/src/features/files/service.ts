@@ -28,9 +28,9 @@ import {
   getTagWithCount,
   getStats,
   updateCategoryThreadId,
-  getCategoryById,
   getCategoriesByStorageTopic,
   getCategoriesBySourceTopic,
+  isStorageTopicOfAnotherNamespace,
 } from "./queries";
 import type { CategoryRow } from "./queries";
 import {
@@ -154,6 +154,9 @@ export async function getThumbnail(
   if (!row || row.fileType !== "photo" || !row.thumbFileId) {
     return { ok: false, error: { code: "NOT_FOUND", message: "thumbnail tidak tersedia" } };
   }
+  // Each miss of the browser's own cache costs function time, bandwidth and (when the Redis path
+  // cache misses) a getFile call against the shared bot, so it is metered like resends.
+  if (!(await reserveQuota(THUMB_QUOTA, userId, 1))) return rateLimited(THUMB_QUOTA);
   try {
     const res = await downloadFile(row.thumbFileId);
     if (!res.body) {
@@ -199,6 +202,16 @@ const TOPIC_QUOTA: Quota = {
   message: `Batas ${TOPIC_QUOTA_MAX} buat/ubah kategori per 10 menit tercapai. Coba lagi nanti.`,
 };
 
+// Thumbnail proxying. Far above a person scrolling the grid (the browser keeps a 30 MB cache of
+// thumbnails it has fetched), low enough to stop a loop.
+export const THUMB_QUOTA_MAX = 1500;
+const THUMB_QUOTA: Quota = {
+  name: "thumb",
+  max: THUMB_QUOTA_MAX,
+  windowSec: 10 * 60,
+  message: `Batas ${THUMB_QUOTA_MAX} thumbnail per 10 menit tercapai. Coba lagi nanti.`,
+};
+
 const quotaKey = (q: Quota, userId: number, now: number): string =>
   `rl:${q.name}:${userId}:${Math.floor(now / 1000 / q.windowSec)}`;
 
@@ -206,6 +219,8 @@ export const resendQuotaKey = (userId: number, now = Date.now()) =>
   quotaKey(RESEND_QUOTA, userId, now);
 export const topicQuotaKey = (userId: number, now = Date.now()) =>
   quotaKey(TOPIC_QUOTA, userId, now);
+export const thumbQuotaKey = (userId: number, now = Date.now()) =>
+  quotaKey(THUMB_QUOTA, userId, now);
 
 const rateLimited = (q: Quota): ServiceResult<never> => ({
   ok: false,
@@ -368,10 +383,7 @@ function storageChatId(): number | null {
 export type TopicStatus = "created" | "failed" | "disabled";
 
 // Creates the forum topic for a category and links it. Returns the threadId, or null.
-export async function createCategoryTopic(
-  categoryId: string,
-  name: string,
-): Promise<number | null> {
+async function createCategoryTopic(categoryId: string, name: string): Promise<number | null> {
   const groupId = storageChatId();
   if (!groupId) return null;
   try {
@@ -385,10 +397,13 @@ export async function createCategoryTopic(
 }
 
 // The storage-group topic of a category. In the storage group's own namespace a topic it was
-// made from lives in the storage group too.
-function storageTopicOf(row: CategoryRow): number | null {
+// made from lives in the storage group too — unless that topic is another namespace's storage
+// topic (a member posted into it), which this category must not rename.
+async function storageTopicOf(row: CategoryRow): Promise<number | null> {
   if (row.threadId) return row.threadId;
-  return row.userId === storageChatId() ? row.sourceThreadId : null;
+  if (row.userId !== storageChatId() || !row.sourceThreadId) return null;
+  const taken = await isStorageTopicOfAnotherNamespace(row.sourceThreadId, row.userId);
+  return taken ? null : row.sourceThreadId;
 }
 
 async function renameCategoryTopic(threadId: number | null, name: string): Promise<void> {
@@ -400,12 +415,6 @@ async function renameCategoryTopic(threadId: number | null, name: string): Promi
     // "TOPIC_NOT_MODIFIED" (same name) or a topic deleted by hand in Telegram — the DB rename stands.
     logger.warn({ err, threadId }, "editForumTopic error");
   }
-}
-
-// For callers that renamed a category directly (the bot's manage flow) and need the topic to follow.
-export async function syncCategoryTopicName(categoryId: string, name: string): Promise<void> {
-  const row = await getCategoryById(categoryId);
-  if (row) await renameCategoryTopic(storageTopicOf(row), name);
 }
 
 // The other direction: a topic renamed by hand in Telegram renames its categories. A storage-group
@@ -490,7 +499,7 @@ export async function updateCategory(
   if (!row) {
     return { ok: false, error: { code: "NOT_FOUND", message: "category tidak ditemukan" } };
   }
-  const topic = storageTopicOf(row);
+  const topic = await storageTopicOf(row);
   const renamesTopic = topic !== null && storageChatId() !== null;
   if (renamesTopic && !(await reserveQuota(TOPIC_QUOTA, userId, 1))) {
     return rateLimited(TOPIC_QUOTA);

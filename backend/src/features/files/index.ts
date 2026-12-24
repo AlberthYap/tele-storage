@@ -3,12 +3,11 @@ export {
   ingestFile,
   listCategories,
   listTags,
-  createCategory,
   createTag,
   getOrCreateCategoryByThread,
   getOrCreateTagByName,
-  createCategoryTopic,
-  syncCategoryTopicName,
+  createCategoryWithTopic,
+  updateCategory,
   renameCategoriesForTopic,
 } from "./service";
 export {
@@ -16,7 +15,6 @@ export {
   toggleFavorite,
   searchFiles,
   getCategoryByIdForUser,
-  renameCategory,
   deleteCategory,
   countFilesByCategory,
   renameTag,

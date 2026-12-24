@@ -4,7 +4,8 @@ import {
   createLoginCode,
   consumeLoginCode,
   registerLoginAttempt,
-  registerLoginFailure,
+  releaseLoginAttempt,
+  clientKey,
   trackRefreshJti,
   consumeRefreshJti,
   revokeRefreshJti,
@@ -29,8 +30,8 @@ describe("auth/session login codes", () => {
     expect("code" in result).toBe(true);
     const code = (result as { code: string }).code;
 
-    const userId = await consumeLoginCode(code);
-    expect(userId).toBe(TEST_USER);
+    const grant = await consumeLoginCode(code);
+    expect(grant).toEqual({ userId: TEST_USER, memberId: null });
 
     const second = await consumeLoginCode(code);
     expect(second).toBeNull();
@@ -65,22 +66,43 @@ describe("auth/session login codes", () => {
     const newCode = (second as { code: string }).code;
 
     expect(await consumeLoginCode(oldCode)).toBeNull();
-    expect(await consumeLoginCode(newCode)).toBe(TEST_USER);
+    expect((await consumeLoginCode(newCode))?.userId).toBe(TEST_USER);
   });
 });
 
 describe("auth/session refresh jti tracking", () => {
   const jti = `test-jti-${Date.now()}`;
 
+  const session = { userId: TEST_USER, memberId: null, family: "fam-test" };
+
   test("a tracked jti can be consumed exactly once", async () => {
-    await trackRefreshJti(jti, TEST_USER);
-    expect(await consumeRefreshJti(jti)).toBe(TEST_USER);
+    await trackRefreshJti(jti, session);
+    expect(await consumeRefreshJti(jti)).toEqual(session);
     expect(await consumeRefreshJti(jti)).toBeNull();
+  });
+
+  test("a refresh value from before families reads as its own family", async () => {
+    const legacy = `test-jti-legacy-${Date.now()}`;
+    await redis.set(`auth:refresh:${legacy}`, String(TEST_USER), "EX", 60);
+    expect(await consumeRefreshJti(legacy)).toEqual({
+      userId: TEST_USER,
+      memberId: null,
+      family: legacy,
+    });
+  });
+
+  test("a group login code carries the member who asked for it", async () => {
+    const GROUP = -900000013;
+    const result = await createLoginCode(GROUP, 900000014);
+    const code = (result as { code: string }).code;
+    expect(code).toHaveLength(8);
+    expect(await consumeLoginCode(code)).toEqual({ userId: GROUP, memberId: 900000014 });
+    await redis.del(`auth:login_cooldown:${GROUP}`);
   });
 
   test("revoking a jti makes it unusable", async () => {
     const jti2 = `test-jti-revoke-${Date.now()}`;
-    await trackRefreshJti(jti2, TEST_USER);
+    await trackRefreshJti(jti2, session);
     await revokeRefreshJti(jti2);
     expect(await consumeRefreshJti(jti2)).toBeNull();
   });
@@ -111,10 +133,47 @@ describe("auth/session login attempt rate limit", () => {
     expect(await registerLoginAttempt("198.51.100.8")).toBe(true);
   });
 
-  test("the global ceiling counts failed guesses and then blocks every client", async () => {
+  test("once the global ceiling is reached every client is refused", async () => {
     await cleanupTestKeys();
-    for (let i = 0; i < 100; i++) await registerLoginFailure();
+    const bucket = Math.floor(Date.now() / 1000 / 60);
+    await redis.set(`auth:login_attempts:global_failed:${bucket}`, "1000", "EX", 60);
     expect(await registerLoginAttempt("198.51.100.9")).toBe(false);
+  });
+
+  test("a concurrent burst from many clients cannot exceed the global ceiling", async () => {
+    await cleanupTestKeys();
+    const bucket = Math.floor(Date.now() / 1000 / 60);
+    await redis.set(`auth:login_attempts:global_failed:${bucket}`, "990", "EX", 60);
+    const burst = Array.from({ length: 50 }, (_, i) => registerLoginAttempt(`192.0.2.${i}`));
+    const allowed = (await Promise.all(burst)).filter(Boolean).length;
+    expect(allowed).toBe(10);
+  });
+
+  test("a released slot (successful login) does not count against the ceiling", async () => {
+    await cleanupTestKeys();
+    const bucket = Math.floor(Date.now() / 1000 / 60);
+    const key = `auth:login_attempts:global_failed:${bucket}`;
+    await registerLoginAttempt("198.51.100.10");
+    await releaseLoginAttempt();
+    expect(Number(await redis.get(key))).toBe(0);
+  });
+
+  test("addresses of one IPv6 /64 share a single per-client limit", async () => {
+    await cleanupTestKeys();
+    for (let i = 1; i <= 10; i++) await registerLoginAttempt(`2001:db8:1:2::${i.toString(16)}`);
+    expect(await registerLoginAttempt("2001:db8:1:2:ffff::1")).toBe(false);
+    expect(await registerLoginAttempt("2001:db8:1:3::1")).toBe(true);
+  });
+});
+
+describe("auth/session clientKey", () => {
+  test("groups IPv6 by /64 and leaves IPv4 alone", () => {
+    expect(clientKey("203.0.113.5")).toBe("203.0.113.5");
+    expect(clientKey("::ffff:203.0.113.5")).toBe("203.0.113.5");
+    expect(clientKey("2001:db8:1:2::abcd")).toBe("2001:db8:1:2::/64");
+    expect(clientKey("2001:DB8:1:2:3:4:5:6")).toBe("2001:db8:1:2::/64");
+    expect(clientKey("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(clientKey("::1")).toBe("0:0:0:0::/64");
   });
 });
 
@@ -123,14 +182,14 @@ describe("auth/session single-use under concurrency", () => {
     const result = await createLoginCode(TEST_USER);
     const code = (result as { code: string }).code;
     const outcomes = await Promise.all(Array.from({ length: 10 }, () => consumeLoginCode(code)));
-    expect(outcomes.filter((u) => u === TEST_USER)).toHaveLength(1);
+    expect(outcomes.filter((g) => g?.userId === TEST_USER)).toHaveLength(1);
   });
 
   test("a refresh jti raced by parallel requests is consumed exactly once", async () => {
-    await trackRefreshJti("test-jti-race", TEST_USER);
+    await trackRefreshJti("test-jti-race", { userId: TEST_USER, memberId: null, family: "f" });
     const outcomes = await Promise.all(
       Array.from({ length: 10 }, () => consumeRefreshJti("test-jti-race")),
     );
-    expect(outcomes.filter((u) => u === TEST_USER)).toHaveLength(1);
+    expect(outcomes.filter((g) => g?.userId === TEST_USER)).toHaveLength(1);
   });
 });

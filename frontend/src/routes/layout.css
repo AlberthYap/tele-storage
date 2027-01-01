@@ -1,0 +1,169 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn-svelte/tailwind.css';
+@import '@fontsource/outfit/400.css';
+@import '@fontsource/outfit/500.css';
+@import '@fontsource/outfit/600.css';
+@import '@fontsource/chivo/600.css';
+@import '@fontsource/chivo/700.css';
+@import '@fontsource/jetbrains-mono/500.css';
+@import '@fontsource/jetbrains-mono/600.css';
+
+@custom-variant dark (&:is(.dark *));
+
+/* Palette from the "File Vault" design (Material-style tonal roles mapped onto shadcn tokens). */
+:root {
+	--background: #f7faf8;
+	--foreground: #181c1b;
+	--card: #ffffff;
+	--card-foreground: #181c1b;
+	--popover: #ffffff;
+	--popover-foreground: #181c1b;
+	--primary: #00652c;
+	--primary-foreground: #ffffff;
+	--primary-hover: #15803d;
+	--secondary: #ebefed;
+	--secondary-foreground: #181c1b;
+	--muted: #f1f4f2;
+	--muted-foreground: #3f493f;
+	--accent: #ebefed;
+	--accent-foreground: #181c1b;
+	--destructive: #ba1a1a;
+	--border: #becabc;
+	--border-strong: #6f7a6e;
+	--input: #becabc;
+	--ring: #00652c;
+	/* chips, active nav item */
+	--tonal: #dae6d7;
+	--tonal-foreground: #3f493f;
+	/* favorite star + category dot accents */
+	--favorite: #a73a00;
+	--tertiary: #97344a;
+	--placeholder: #6f7a6e;
+	--chart-1: #00652c;
+	--chart-2: #a73a00;
+	--chart-3: #97344a;
+	--chart-4: #15803d;
+	--chart-5: #fd651e;
+	--radius: 0.5rem;
+	--sidebar: #f1f4f2;
+	--sidebar-foreground: #3f493f;
+	--sidebar-primary: #00652c;
+	--sidebar-primary-foreground: #ffffff;
+	--sidebar-accent: #ebefed;
+	--sidebar-accent-foreground: #181c1b;
+	--sidebar-border: #becabc;
+	--sidebar-ring: #00652c;
+}
+
+.dark {
+	--background: #101413;
+	--foreground: #e0e3e1;
+	--card: #181c1b;
+	--card-foreground: #e0e3e1;
+	--popover: #1c201f;
+	--popover-foreground: #e0e3e1;
+	--primary: #79db8d;
+	--primary-foreground: #003916;
+	--primary-hover: #15803d;
+	--secondary: #272b2a;
+	--secondary-foreground: #e0e3e1;
+	--muted: #1c201f;
+	--muted-foreground: #becabc;
+	--accent: #1c201f;
+	--accent-foreground: #e0e3e1;
+	--destructive: #ffb4ab;
+	--border: #3f493f;
+	--border-strong: #889487;
+	--input: #3f493f;
+	--ring: #79db8d;
+	--tonal: #3f493f;
+	--tonal-foreground: #becabc;
+	--favorite: #ffb599;
+	--tertiary: #ffb2bd;
+	--placeholder: #889487;
+	--chart-1: #3fa65c; /* darker than primary: validated for marks on the dark surface */
+	--chart-2: #ffb599;
+	--chart-3: #ffb2bd;
+	--chart-4: #15803d;
+	--chart-5: #f66018;
+	--sidebar: #181c1b;
+	--sidebar-foreground: #becabc;
+	--sidebar-primary: #79db8d;
+	--sidebar-primary-foreground: #003916;
+	--sidebar-accent: #1c201f;
+	--sidebar-accent-foreground: #e0e3e1;
+	--sidebar-border: #3f493f;
+	--sidebar-ring: #79db8d;
+}
+
+@theme inline {
+	--font-sans: 'Outfit', sans-serif;
+	--font-heading: 'Chivo', sans-serif;
+	--font-mono: 'JetBrains Mono', monospace;
+	--color-primary-hover: var(--primary-hover);
+	--color-border-strong: var(--border-strong);
+	--color-tonal: var(--tonal);
+	--color-tonal-foreground: var(--tonal-foreground);
+	--color-favorite: var(--favorite);
+	--color-tertiary: var(--tertiary);
+	--color-placeholder: var(--placeholder);
+	--color-sidebar-ring: var(--sidebar-ring);
+	--color-sidebar-border: var(--sidebar-border);
+	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+	--color-sidebar-accent: var(--sidebar-accent);
+	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+	--color-sidebar-primary: var(--sidebar-primary);
+	--color-sidebar-foreground: var(--sidebar-foreground);
+	--color-sidebar: var(--sidebar);
+	--color-chart-5: var(--chart-5);
+	--color-chart-4: var(--chart-4);
+	--color-chart-3: var(--chart-3);
+	--color-chart-2: var(--chart-2);
+	--color-chart-1: var(--chart-1);
+	--color-ring: var(--ring);
+	--color-input: var(--input);
+	--color-border: var(--border);
+	--color-destructive: var(--destructive);
+	--color-accent-foreground: var(--accent-foreground);
+	--color-accent: var(--accent);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-muted: var(--muted);
+	--color-secondary-foreground: var(--secondary-foreground);
+	--color-secondary: var(--secondary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-primary: var(--primary);
+	--color-popover-foreground: var(--popover-foreground);
+	--color-popover: var(--popover);
+	--color-card-foreground: var(--card-foreground);
+	--color-card: var(--card);
+	--color-foreground: var(--foreground);
+	--color-background: var(--background);
+	/* design scale: 6 / 8 / 12 / 16 / 24 px */
+	--radius-sm: 6px;
+	--radius-md: 8px;
+	--radius-lg: 12px;
+	--radius-xl: 16px;
+	--radius-2xl: 24px;
+	--radius-3xl: 24px;
+	--radius-4xl: 24px;
+}
+
+@layer base {
+	* {
+		@apply border-border outline-ring/50;
+	}
+	body {
+		@apply bg-background text-foreground;
+	}
+	html {
+		@apply font-sans antialiased;
+		/* keep layout from shifting when a short result list removes the scrollbar */
+		scrollbar-gutter: stable;
+	}
+	h1,
+	h2,
+	h3 {
+		@apply font-heading;
+	}
+}
